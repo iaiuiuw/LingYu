@@ -17,6 +17,11 @@ from .config import BotConfig, default_config_path
 from .llm import LLMError
 
 
+# App Server 使用按行分隔的 JSON；默认 asyncio StreamReader 限制约为 64 KiB，
+# 大型工具输出或文件元数据可能超过该限制。保留一个明确的上限，避免无限制读取。
+_APP_SERVER_STREAM_LIMIT = 64 * 1024 * 1024
+
+
 def _format_file_size(size: int) -> str:
     size = int(size or 0)
     if size <= 0:
@@ -58,6 +63,7 @@ class _AppServerConnection:
                 self.command, "app-server", "--stdio",
                 cwd=str(self.workspace), stdin=asyncio.subprocess.PIPE,
                 stdout=asyncio.subprocess.PIPE, stderr=asyncio.subprocess.PIPE,
+                limit=_APP_SERVER_STREAM_LIMIT,
             )
             self._save_process_identity(self.process)
             self._reader = asyncio.create_task(self._read_messages())
@@ -197,6 +203,7 @@ class _AppServerConnection:
     async def _read_messages(self) -> None:
         assert self.process and self.process.stdout
         process = self.process
+        reader_failed = False
         try:
             while line := await process.stdout.readline():
                 try:
@@ -217,8 +224,11 @@ class _AppServerConnection:
         except asyncio.CancelledError:
             raise
         except Exception as exc:
+            reader_failed = True
             self.debug(f"app-server reader failed: {exc}")
         finally:
+            if reader_failed:
+                await self._terminate_process_after_reader_failure(process)
             if self.process is process:
                 self.process = None
             self._remove_process_identity(expected_pid=process.pid)
@@ -230,6 +240,25 @@ class _AppServerConnection:
                     state["status"] = "failed"
                     state["error"] = "app-server connection closed"
                     state["done"].set()
+
+    async def _terminate_process_after_reader_failure(
+        self, process: asyncio.subprocess.Process
+    ) -> None:
+        """回收 reader 已失效但仍占用 thread writer 的 App Server。"""
+        if process.returncode is not None:
+            return
+        try:
+            process.terminate()
+        except ProcessLookupError:
+            return
+        try:
+            await asyncio.wait_for(process.wait(), timeout=5)
+        except asyncio.TimeoutError:
+            try:
+                process.kill()
+            except ProcessLookupError:
+                return
+            await process.wait()
 
     async def _read_stderr(self) -> None:
         assert self.process and self.process.stderr

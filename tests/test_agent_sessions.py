@@ -5,7 +5,12 @@ import unittest
 from pathlib import Path
 from unittest.mock import AsyncMock, Mock, patch
 
-from lingyu.bot.agent import CodexAgentClient, _AppServerConnection, _format_file_size
+from lingyu.bot.agent import (
+    CodexAgentClient,
+    _AppServerConnection,
+    _APP_SERVER_STREAM_LIMIT,
+    _format_file_size,
+)
 from lingyu.bot.config import BotConfig
 
 
@@ -92,6 +97,56 @@ class AgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertTrue(done.is_set())
         self.assertEqual(connection._turns["thread"]["status"], "failed")
         self.assertEqual(connection._turns["thread"]["error"], "network error")
+
+    async def test_app_server_start_raises_stream_limit(self):
+        connection = _AppServerConnection("codex", Path.cwd(), "read-only", lambda _: None)
+        process = Mock()
+        process.pid = 123
+        process.returncode = None
+        process.stdin = Mock()
+        process.stdout = Mock()
+        process.stderr = Mock()
+        connection.request = AsyncMock(return_value={})
+        connection.notify = AsyncMock()
+        with patch("lingyu.bot.agent.asyncio.create_subprocess_exec", new_callable=AsyncMock) as spawn:
+            def discard_task(coro):
+                coro.close()
+                return Mock()
+
+            with patch("lingyu.bot.agent.asyncio.create_task", side_effect=discard_task):
+                spawn.return_value = process
+                await connection.start()
+
+        self.assertEqual(spawn.call_args.kwargs["limit"], _APP_SERVER_STREAM_LIMIT)
+
+    async def test_reader_failure_terminates_leftover_app_server(self):
+        connection = _AppServerConnection("codex", Path.cwd(), "read-only", lambda _: None)
+        process = Mock()
+        process.pid = 123
+        process.returncode = None
+        process.stdout.readline = AsyncMock(side_effect=RuntimeError("line too long"))
+        process.terminate = Mock()
+        process.wait = AsyncMock()
+        connection.process = process
+        with patch.object(connection, "_remove_process_identity"):
+            await connection._read_messages()
+
+        process.terminate.assert_called_once_with()
+        process.wait.assert_awaited_once_with()
+
+    async def test_cancelled_reader_does_not_terminate_process(self):
+        connection = _AppServerConnection("codex", Path.cwd(), "read-only", lambda _: None)
+        process = Mock()
+        process.pid = 123
+        process.returncode = None
+        process.stdout.readline = AsyncMock(side_effect=asyncio.CancelledError())
+        process.terminate = Mock()
+        connection.process = process
+        with patch.object(connection, "_remove_process_identity"):
+            with self.assertRaises(asyncio.CancelledError):
+                await connection._read_messages()
+
+        process.terminate.assert_not_called()
 
     async def test_new_thread_starts_turn_without_resuming_empty_thread(self):
         with tempfile.TemporaryDirectory() as tmp:
