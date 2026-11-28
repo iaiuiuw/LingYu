@@ -1,13 +1,14 @@
 [project]
 name = "lingyu"
-version = "0.8.19"
-description = "灵语（LingYu）- 面向通用 AI Agent 的微信桌面自动化工具服务"
+version = "0.9.6"
+description = "灵语（LingYu）- 面向通用 AI Agent 的微信 / QQ 机器人桌面自动化工具服务"
 readme = "README.md"
 requires-python = ">=3.10"
 license = { file = "LICENSE" }
 authors = [{ name = "CheserEri" }]
 keywords = [
     "wechat",
+    "qq-bot",
     "mcp",
     "model-context-protocol",
     "automation",
@@ -33,13 +34,15 @@ classifiers = [
 ]
 # 运行 MCP 服务 + 桌面助手所需的**公共**依赖（不区分后端）。
 #   mcp      —— MCP 协议服务端
-#   httpx    —— 调用兼容 OpenAI 的模型接口
+#   httpx    —— 调用兼容 OpenAI 的模型接口 / QQ 开放平台 HTTP API
+#   websockets —— QQ 机器人网关长连接
 #   pillow   —— 推文/小红书卡片渲染
 #   pywebview—— 桌面窗口（--gui），Windows 上会带 pythonnet
 #   loguru   —— 桌面界面的日志 sink，以及 packaging/wechat_bridge.py 直接用
 dependencies = [
     "mcp>=2",
     "httpx>=0.27",
+    "websockets>=12",
     "pillow>=10",
     "pywebview>=5",
     "loguru>=0.7",

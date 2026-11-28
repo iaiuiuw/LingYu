@@ -9,10 +9,10 @@ from tests.test_bot import FakeAdapter, make_record
 class TriggerOnlyTests(unittest.IsolatedAsyncioTestCase):
     async def test_group_event_triggers_once_without_outer_send(self):
         adapter = FakeAdapter()
-        config = BotConfig(enabled=True, agent_enabled=True, agent_self_reply=True,
-                           all_groups=False, groups=[], humanize=True,
-                           reply_probability=0.0, quiet_hours_enabled=True,
-                           quiet_hours_start="00:00", quiet_hours_end="23:59")
+        config = BotConfig(
+            enabled=True, agent_enabled=True, agent_self_reply=True,
+            all_groups=False, groups=[],
+        )
         engine = BotEngine(adapter, config)
         record = make_record(is_group=True, is_at_me=False, message_id="test-1")
         agent = AsyncMock()

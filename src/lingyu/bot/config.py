@@ -26,20 +26,43 @@ def default_config_path() -> Path:
     return base / "lingyu" / "bot.json"
 
 
+def _env_platform() -> str:
+    value = os.environ.get("LINGYU_PLATFORM", "").strip().lower()
+    return value if value in ("wechat", "qq") else "wechat"
+
+
 @dataclass
 class BotConfig:
     """自动回复运行参数（均可在桌面界面修改）。"""
 
-    # 自动回复总开关。
+    # 助手服务总开关（桌面「运行状态」页的启动/停止）。
+    # 关闭后引擎不运行，聊天、链接解析、撤回全部暂停；它不管具体功能，
+    # 具体开不开由下面 enabled / link_parse_enabled / recall_enabled 决定。
+    service_enabled: bool = True
+
+    # 聊天与情感总开关（只决定「要不要开口」）。
     enabled: bool = False
 
-    # ---- 触发条件 ----
-    reply_private: bool = True   # 私聊：每条入站消息都回复
-    trigger_at: bool = True     # 群聊：@我 时回复
-    trigger_reply: bool = True  # 群聊：引用/回复我的消息时回复
-    # 会话延续：刚被回复过的发送者在该窗口内再次发言也回复（0=关闭）。
-    # 用于「回复 A 之后 A 继续补充，机器人接着回」的连续对话。
-    continuation_seconds: float = 120.0
+    # ---- 接入平台 ----
+    # wechat：桌面微信；qq：QQ 机器人官方 API v2（AppID / AppSecret）。
+    # 桌面端可以同时启用多个终端（两个开关都打开即并行运行）；
+    # platform 只作为环境变量 / 旧配置的默认值与 MCP 的默认终端。
+    # 切换平台后由桌面端重建适配器（保存并应用，无需重启）。
+    # 首次运行（还没有 bot.json）时从环境变量读取；保存后以界面配置为准。
+    platform: str = field(default_factory=_env_platform)
+    wechat_enabled: bool = True
+    qq_enabled: bool = False
+    qq_app_id: str = field(
+        default_factory=lambda: os.environ.get("QQ_BOT_APP_ID", "").strip()
+    )
+    qq_app_secret: str = field(
+        default_factory=lambda: os.environ.get("QQ_BOT_APP_SECRET", "").strip()
+    )
+
+    # ---- 触发条件（什么算「在跟我说话」，不是「多久回一次」）----
+    reply_private: bool = True   # 私聊：每条入站消息都交给情绪引擎判断
+    trigger_at: bool = True      # 群聊：@我 时交给情绪引擎
+    trigger_reply: bool = True   # 群聊：引用/回复我的消息时交给情绪引擎
 
     # ---- 作用范围 ----
     # True=所有群；False=仅 groups 白名单内的群。
@@ -55,7 +78,7 @@ class BotConfig:
     timeout_seconds: float = 30.0
 
     # ---- 本地 Codex Agent（默认关闭）----
-    # 开启后，普通回复请求交给本机 Codex CLI，可在指定工作区内使用工具。
+    # 开启后，普通回复请求交给本机 Codex，可在指定工作区内使用工具。
     agent_enabled: bool = False
     agent_self_reply: bool = False
     agent_workspace: str = ""
@@ -64,78 +87,60 @@ class BotConfig:
     agent_session_file: str = ""
     # Codex 子进程的命令执行沙箱；full-access 由用户显式启用。
     agent_sandbox_mode: str = "danger-full-access"
-    # 纯触发模式下由 Agent 发送微信消息的协议：mcp 或 http。
+    # 纯触发模式下由 Agent 发送消息的协议：mcp 或 http。
     agent_reply_transport: str = "mcp"
     # ---- HTTP Webhook（通用模型发送接口）----
-    # 开启后，引擎会自动启动本地 HTTP webhook 服务
-    # 任何模型都能通过 HTTP POST 主动发送消息
     webhook_enabled: bool = False
     webhook_port: int = 18765
-    webhook_token: str = ''
+    webhook_token: str = ""
     # 允许 Agent 通过微信发送文件的根目录；其所有子目录也允许。
     allow_send_dirs: list[str] = field(default_factory=list)
 
+    # ---- 上下文 ----
+    # 链接解析要回看多少条消息（不是「模型看多少」，那是内核自己的记忆）。
+    context_messages: int = 20
 
-    # ---- 上下文与节流 ----
-    context_messages: int = 20       # 送给模型的最近消息条数
-    cooldown_seconds: float = 3.0    # 同一会话同一发送者的冷却秒数
-
-    # ---- 人设 ----
-    # 用户自定义人设；空串（默认）表示不注入任何人设。
-    persona_custom: str = ""
-
-    # ---- 拟人化：让自动回复更像真人 ----
-    # 总开关；关闭后恢复「收到即整段回复」的旧行为。
-    humanize: bool = True
-    # 触发后实际回复的概率（0~1）。1 = 每条都回；越小越像真人（会漏回）。
-    reply_probability: float = 0.85
-    # 把较长回复拆成多条短消息发出，模拟真人分句连发。
-    split_replies: bool = True
-    # 单次最多拆成几条。
-    split_max_parts: int = 3
-    # 仅当回复长度超过该字数才分条（避免把一句短话也拆开）。
-    split_min_length: int = 40
-    # 分条之间的间隔区间（秒）。
-    split_delay_min: float = 0.4
-    split_delay_max: float = 1.2
-
-    # ---- 静默：降低存在感，避免打扰 ----
-    # 静默时段内不回复任何人（含主动参与）。支持跨零点，如 23:00-08:00。
-    quiet_hours_enabled: bool = False
-    quiet_hours_start: str = "23:00"
-    quiet_hours_end: str = "08:00"
-    # 群级节流：每个群在窗口内最多回复多少条，超出则静默（0 = 不限制）。
-    group_rate_enabled: bool = True
-    group_rate_window_minutes: float = 30.0
-    group_rate_max_replies: int = 5
-
-    # ---- 偶发参与（主动水群）----
-    # 默认关闭：开启后引擎会周期性检查群聊，偶发主动接一句。
-    proactive_enabled: bool = False
-    # 检查间隔区间（秒）：每隔这个随机时间检查一次。
-    proactive_interval_min: float = 300.0
-    proactive_interval_max: float = 900.0
-    # 单次检查中实际主动发言的概率。
-    proactive_probability: float = 0.1
-    # 仅当群里最近这段时间（秒）内有过新消息才考虑主动发言。
-    proactive_recent_seconds: float = 600.0
-    # 同一群两次主动发言之间的最小间隔（秒）。
-    proactive_per_group_cooldown: float = 1800.0
+    # ---- 情绪引擎（混合人格内核）----
+    # 四层结构：身份内核 / 心境 / 关系与情节记忆 / 人格札记。
+    # 不再是十个 Agent 分阶段协作。
+    emotion_enabled: bool = True
+    # 身份 id：内置 violet，用户可放 %APPDATA%\lingyu\identity\<id>.json 覆盖。
+    emotion_identity: str = "violet"
+    # 大模型参与程度：
+    #   expression 只有表达调模型，人格札记走规则（一轮 1 次，快且便宜）
+    #   all        表达 + 每天最多一次札记 LLM
+    #   none       全部走规则（没有 Key 时的默认降级路径）
+    emotion_llm_mode: str = "expression"
+    # 人格札记目录；空串表示 %APPDATA%\lingyu\persona。
+    emotion_persona_dir: str = ""
+    # 是否启用全局人格札记；关闭后只保留身份 + 心境 + 情节记忆。
+    emotion_persona_enabled: bool = True
+    # 情绪状态目录；空串表示 %APPDATA%\lingyu\emotion。
+    emotion_state_dir: str = ""
 
     # ---- 自由活动（定时唤醒已有 Codex 会话）----
-    # 与上面的主动水群完全独立：默认关闭；启动后先等待一个随机间隔再触发。
+    # 默认关闭；启动后先等待随机间隔，不立即触发。
     free_activity_enabled: bool = False
-    # 相邻两次自由活动的随机间隔（秒）。默认 2–6 小时。
     free_activity_interval_min: float = 7200.0
     free_activity_interval_max: float = 21600.0
-    # 目标微信会话，每行一个；会话必须先已建立过 Codex thread。
+    # 每行一个目标；目标必须已经建立过 Codex thread。
     free_activity_targets: str = ""
+
+    # ---- 重新开口（自己起头说话）----
+    # 这里**没有开关**。说不说、隔多久说全在内核里：
+    #   · 沉默时长 ≥ 身份文件的 silence_reopen_hours 才够格；
+    #   · 同一个「没被回应」的沉默只开口一次（regulation.reopen_done）；
+    #   · 深夜不主动开口（regulation 的夜间规则）。
+    # 设计文档里「是否保持沉默」是表达 Agent 的职责（§3.7），不是宿主配置项，
+    # 所以宿主只提供一个时钟，不提供「允不允许开口」的开关。
 
     # ---- 图像识别（需模型支持视觉）----
     # 关闭时图片只以「[图片]」文本形式进入上下文，不发送图片数据。
     vision_enabled: bool = False
     # 单次请求最多附带几张上下文图片（0 = 不带图）。
     vision_max_images: int = 3
+    # current_message=只看触发本轮的消息图片；conversation=回看当前会话上下文图片。
+    vision_scope: str = "conversation"
 
     # ---- 链接解析（检测到链接时自动解析并喂给模型）----
     # 开启后，上下文里出现的链接会被解析（标题/作者/时长/简介），
@@ -190,6 +195,14 @@ class BotConfig:
     # 头像/昵称/正文/竖排长图/页脚）。图文笔记只发卡片（不下载原图），
     # 视频笔记在卡片之后再下载视频回发。
     link_xhs_card_enabled: bool = True
+    # 抖音 / TikTok 视频额外发一张「评论区热评」截图（前 N 条，按点赞排序）。
+    # 与「下载并回发」相互独立：消息里带关键词（默认「热评」）时，即使没开
+    # 下载也会单独回一张热评图。
+    link_comments_enabled: bool = True
+    # 截图里取几条热评（1–20）。
+    link_comments_count: int = 10
+    # 「按需触发」关键词（逗号分隔）；留空 = 只能等下载时自动附带。
+    link_comments_keywords: str = "热评"
     # 识别到链接时先回一句**固定**提示（不经过大模型），让用户知道正在处理。
     # 私聊与群聊都生效（群聊里不必 @ 机器人）。
     link_ack_enabled: bool = True
@@ -233,6 +246,16 @@ class BotConfig:
         """去掉末尾斜杠，便于拼接 /chat/completions。"""
         return self.api_base.strip().rstrip("/")
 
+    @property
+    def engine_required(self) -> bool:
+        """是否有功能需要引擎（聊天 / 链接解析 / 撤回任一开启）。"""
+        return bool(self.enabled or self.link_parse_enabled or self.recall_enabled)
+
+    @property
+    def service_active(self) -> bool:
+        """引擎是否应该运行：服务总开关打开，且至少有一项功能开启。"""
+        return bool(self.service_enabled and self.engine_required)
+
     def to_dict(self) -> dict:
         return asdict(self)
 
@@ -246,15 +269,31 @@ class BotConfig:
         config = cls(**clean)
         # 类型纠正，避免坏配置导致后续崩溃。
         config.groups = [str(item) for item in config.groups if str(item).strip()]
+        # 接入平台与 QQ 凭据。
+        platform = str(config.platform or "").strip().lower()
+        config.platform = platform if platform in ("wechat", "qq") else "wechat"
+        # 旧配置没有这两个开关：按 platform 推导，避免升级后突然双端同时上线。
+        if "wechat_enabled" not in data and "qq_enabled" not in data:
+            config.wechat_enabled = config.platform == "wechat"
+            config.qq_enabled = config.platform == "qq"
+        config.wechat_enabled = bool(config.wechat_enabled)
+        config.qq_enabled = bool(config.qq_enabled)
+        if not config.wechat_enabled and not config.qq_enabled:
+            # 至少保留一个终端；界面也会阻止把最后一个关掉。
+            config.wechat_enabled = config.platform != "qq"
+            config.qq_enabled = config.platform == "qq"
+        config.qq_app_id = str(config.qq_app_id or "").strip()
+        config.qq_app_secret = str(config.qq_app_secret or "").strip()
+        # 旧配置没有服务总开关：默认视为已开启，保持升级前「启动即工作」的行为。
+        config.service_enabled = bool(config.service_enabled)
+        config.enabled = bool(config.enabled)
         config.context_messages = max(1, int(config.context_messages))
-        config.cooldown_seconds = max(0.0, float(config.cooldown_seconds))
-        config.continuation_seconds = max(
-            0.0, float(config.continuation_seconds)
-        )
         config.temperature = float(config.temperature)
         config.max_tokens = max(1, int(config.max_tokens))
         config.timeout_seconds = max(1.0, float(config.timeout_seconds))
+        # 本地 Codex Agent / Webhook。
         config.agent_enabled = bool(config.agent_enabled)
+        config.agent_self_reply = bool(config.agent_self_reply)
         config.agent_workspace = str(config.agent_workspace or "").strip()
         config.agent_command = str(config.agent_command or "codex").strip()
         config.agent_timeout_seconds = max(10.0, float(config.agent_timeout_seconds))
@@ -266,11 +305,15 @@ class BotConfig:
             "read-only", "workspace-write", "danger-full-access"
         }:
             config.agent_sandbox_mode = "workspace-write"
-        config.agent_reply_transport = str(config.agent_reply_transport or "mcp").strip().lower()
+        config.agent_reply_transport = str(
+            config.agent_reply_transport or "mcp"
+        ).strip().lower()
         if config.agent_reply_transport not in {"mcp", "http"}:
             config.agent_reply_transport = "mcp"
         config.webhook_enabled = bool(config.webhook_enabled)
-        config.webhook_port = max(1, min(65535, int(config.webhook_port or 18765)))
+        config.webhook_port = max(
+            1, min(65535, int(config.webhook_port or 18765))
+        )
         config.webhook_token = str(config.webhook_token or "").strip()
         raw_send_dirs = config.allow_send_dirs or []
         if isinstance(raw_send_dirs, str):
@@ -278,49 +321,14 @@ class BotConfig:
         config.allow_send_dirs = [
             str(item).strip() for item in raw_send_dirs if str(item).strip()
         ]
-
-        # 拟人化参数：概率钳制到 [0,1]，条数与间隔取合法范围。
-        config.humanize = bool(config.humanize)
-        config.reply_probability = min(
-            1.0, max(0.0, float(config.reply_probability))
-        )
-        config.split_replies = bool(config.split_replies)
-        config.split_max_parts = max(1, int(config.split_max_parts))
-        config.split_min_length = max(0, int(config.split_min_length))
-        config.split_delay_min = max(0.0, float(config.split_delay_min))
-        config.split_delay_max = max(
-            config.split_delay_min, float(config.split_delay_max)
-        )
-        # 静默 / 节流 / 主动参与参数。
-        config.quiet_hours_enabled = bool(config.quiet_hours_enabled)
-        config.quiet_hours_start = str(config.quiet_hours_start or "").strip()
-        config.quiet_hours_end = str(config.quiet_hours_end or "").strip()
-        config.group_rate_enabled = bool(config.group_rate_enabled)
-        config.group_rate_window_minutes = max(
-            0.0, float(config.group_rate_window_minutes)
-        )
-        config.group_rate_max_replies = max(0, int(config.group_rate_max_replies))
-        config.proactive_enabled = bool(config.proactive_enabled)
-        config.proactive_interval_min = max(1.0, float(config.proactive_interval_min))
-        config.proactive_interval_max = max(
-            config.proactive_interval_min, float(config.proactive_interval_max)
-        )
-        config.proactive_probability = min(
-            1.0, max(0.0, float(config.proactive_probability))
-        )
-        config.proactive_recent_seconds = max(
-            0.0, float(config.proactive_recent_seconds)
-        )
-        config.proactive_per_group_cooldown = max(
-            0.0, float(config.proactive_per_group_cooldown)
-        )
         # 自由活动：最短 1 分钟，上限跟随下限；目标按行保存并去重。
         config.free_activity_enabled = bool(config.free_activity_enabled)
         config.free_activity_interval_min = max(
             60.0, float(config.free_activity_interval_min)
         )
         config.free_activity_interval_max = max(
-            config.free_activity_interval_min, float(config.free_activity_interval_max)
+            config.free_activity_interval_min,
+            float(config.free_activity_interval_max),
         )
         raw_targets = config.free_activity_targets or ""
         if isinstance(raw_targets, (list, tuple)):
@@ -335,8 +343,25 @@ class BotConfig:
                 seen_targets.add(target)
                 normalized_targets.append(target)
         config.free_activity_targets = "\n".join(normalized_targets)
+        # 情绪引擎参数。
+        config.emotion_enabled = bool(config.emotion_enabled)
+        config.emotion_identity = (
+            str(config.emotion_identity or "").strip() or "violet"
+        )
+        # 兼容旧配置：旧身份 id 继续指向改名后的内置身份。
+        if config.emotion_identity == "song_nuan":
+            config.emotion_identity = "violet"
+        mode = str(config.emotion_llm_mode or "").strip().lower()
+        # 未知取值按「只让表达走模型」处理：默认省 token，也不静默退化成纯规则。
+        config.emotion_llm_mode = mode if mode in ("all", "expression", "none") else "expression"
+        config.emotion_persona_dir = str(config.emotion_persona_dir or "").strip()
+        config.emotion_persona_enabled = bool(config.emotion_persona_enabled)
+        config.emotion_state_dir = str(config.emotion_state_dir or "").strip()
         config.vision_enabled = bool(config.vision_enabled)
         config.vision_max_images = max(0, int(config.vision_max_images))
+        config.vision_scope = str(config.vision_scope or "conversation").strip().lower()
+        if config.vision_scope not in ("current_message", "conversation"):
+            config.vision_scope = "conversation"
         # 链接解析参数。
         config.link_parse_enabled = bool(config.link_parse_enabled)
         config.link_parse_max = max(0, int(config.link_parse_max))
@@ -357,6 +382,13 @@ class BotConfig:
         config.link_tweet_card_enabled = bool(config.link_tweet_card_enabled)
         config.link_tweet_translate = bool(config.link_tweet_translate)
         config.link_xhs_card_enabled = bool(config.link_xhs_card_enabled)
+        config.link_comments_enabled = bool(config.link_comments_enabled)
+        config.link_comments_count = min(
+            20, max(1, int(config.link_comments_count))
+        )
+        config.link_comments_keywords = str(
+            config.link_comments_keywords or ""
+        ).strip()
         # 目标语言留空即回到默认值——空串会让提示词变成「翻译成」这种半句话。
         config.link_tweet_translate_target = (
             str(config.link_tweet_translate_target or "").strip() or "简体中文"
@@ -406,6 +438,11 @@ class BotConfig:
         """撤回指令词列表。"""
         return parse_recall_keywords(self.recall_keywords)
 
+    def comment_keyword_list(self) -> list[str]:
+        """评论区截图的关键词（配置里用逗号/换行分隔）。"""
+        raw = re.split(r"[,，、;；\s]+", str(self.link_comments_keywords or ""))
+        return [item.strip() for item in raw if item.strip()]
+
     def free_activity_target_list(self) -> list[str]:
         """自由活动目标会话；每行一个，兼容手改配置中的列表。"""
         raw = self.free_activity_targets
@@ -429,6 +466,19 @@ class BotConfig:
     def download_quota_bytes(self) -> int:
         """下载目录总占用上限（字节）；0 表示不限制。"""
         return max(0, int(self.link_download_quota_mb)) * 1024 * 1024
+
+    def emotion_dir(self) -> Path:
+        """情绪状态目录：显式配置优先，否则 %APPDATA%\\lingyu\\emotion。
+
+        导入放在函数里：``bot.config`` 被 ``bot.emotion`` 的宿主侧依赖，
+        模块级互相导入会绕成环。
+        """
+        raw = self.emotion_state_dir.strip()
+        if raw:
+            return Path(raw).expanduser()
+        from .emotion.session import default_state_dir
+
+        return default_state_dir()
 
     def save(self, path: Path | None = None) -> Path:
         target = path or default_config_path()

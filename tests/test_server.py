@@ -29,6 +29,7 @@ EXPECTED_TOOLS = {
     "search_contact",
     "get_chat_info",
     "send_file",
+    "send_voice",
     "get_recent_messages",
     "set_monitored_chats",
 }
