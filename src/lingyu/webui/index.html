@@ -243,6 +243,27 @@
             </div>
           </div>
         </div>
+        <div class="card">
+          <div class="card-label">自由活动</div>
+          <label class="switch-row"><span>允许按随机间隔唤醒指定会话（默认关闭）</span>
+            <input type="checkbox" class="switch" data-key="free_activity_enabled"/></label>
+          <p class="hint">需先开启「自动回复」总开关。开启后会唤醒目标会话已有的 Codex thread，由工作区的「自由活动」skill 决定做什么。刚启动或刚开启时不会立刻触发，而是先等待一个随机间隔。</p>
+          <div class="grid-2">
+            <div class="field">
+              <label>间隔下限（分钟）</label>
+              <input type="number" min="1" max="1440" data-key="free_activity_interval_min"/>
+            </div>
+            <div class="field">
+              <label>间隔上限（分钟）</label>
+              <input type="number" min="1" max="1440" data-key="free_activity_interval_max"/>
+            </div>
+          </div>
+          <div class="field">
+            <label>目标会话（每行一个，填群名或联系人名称）</label>
+            <textarea data-key="free_activity_targets" rows="4" placeholder="六竹&#10;某个群"></textarea>
+          </div>
+          <p class="hint">目标必须已有现成的 Codex thread；找不到、同名或有多个候选时会跳过并写日志，不会自动新建 thread。</p>
+        </div>
         <div class="actions"><button class="btn primary" id="save-quiet">保存设置</button></div>
       </section>
 

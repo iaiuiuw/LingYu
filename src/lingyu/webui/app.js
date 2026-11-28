@@ -32,8 +32,11 @@ function fmtRange(value) {
 function bindDraftToControls() {
   $$("[data-key]").forEach((el) => {
     const key = el.dataset.key;
+    // 自由活动配置以秒存储，界面用分钟展示。
+    const minuteField = key === "free_activity_interval_min" || key === "free_activity_interval_max";
     if (el.type === "checkbox") el.checked = !!draft[key];
     else if (key === "allow_send_dirs") el.value = (draft[key] || []).join("\n");
+    else if (minuteField) el.value = fmtRange(Number(draft[key] || 0) / 60);
     else el.value = draft[key] ?? "";
     if (el.type === "range") {
       const label = rangeLabel(el);
@@ -47,6 +50,7 @@ function bindDraftToControls() {
         const label = rangeLabel(el);
         if (label) label.textContent = fmtRange(el.value);
       } else if (key === "allow_send_dirs") draft[key] = el.value.split("\n").map((s) => s.trim()).filter(Boolean);
+      else if (minuteField) draft[key] = Math.max(0, Number(el.value || 0) * 60);
       else draft[key] = el.value;
     };
     el.addEventListener("input", onEdit);
