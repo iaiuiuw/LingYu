@@ -2672,6 +2672,14 @@ class WeChatBridge:
                 ).strip()
                 title = re.sub(r"\s+", " ", title)
                 if title:
+                    # 小程序卡片（type=33 等）：<url> 只是 waerrpage 降级地址，
+                    # 真正能定位页面的是 <weappinfo><pagepath>。lingyu 新增：
+                    # 有 pagepath 时优先保留它，并附上 appid。
+                    pagepath = WeChatBridge._extract_weapp_field(text, "pagepath")
+                    if pagepath:
+                        weapp_appid = WeChatBridge._extract_weapp_field(text, "appid")
+                        suffix = f" (appid={weapp_appid})" if weapp_appid else ""
+                        return f"{title[:300]}\n{pagepath}{suffix}"
                     return (
                         f"{title[:300]}\n{link_url}" if link_url else title[:300]
                     )
@@ -2690,6 +2698,34 @@ class WeChatBridge:
             return link_url or "[卡片消息]"
 
         return text.strip()
+
+    @staticmethod
+    def _extract_weapp_field(text: str, field: str) -> str:
+        """从 <weappinfo> 块里取字段（小程序卡片的 pagepath / appid 等）。
+
+        lingyu 新增：只读，不改变其它类型卡片的归一化结果。
+        """
+        block = re.search(
+            r"<weappinfo\b[^>]*>(.*?)</weappinfo>",
+            text,
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not block:
+            return ""
+        match = re.search(
+            rf"<{field}\b[^>]*>(.*?)</{field}>",
+            block.group(1),
+            flags=re.IGNORECASE | re.DOTALL,
+        )
+        if not match:
+            return ""
+        value = re.sub(
+            r"<!\[CDATA\[(.*?)\]\]>",
+            r"\1",
+            match.group(1),
+            flags=re.DOTALL,
+        )
+        return re.sub(r"\s+", " ", value).strip()
 
     @staticmethod
     def _extract_reply_target(raw_content: str) -> str:
