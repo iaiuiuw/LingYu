@@ -1247,6 +1247,42 @@ class BridgeNormalizeTests(unittest.TestCase):
         raw = "<msg><appmsg><title>只有标题</title></appmsg></msg>"
         self.assertEqual(normalize(raw), "只有标题")
 
+    def test_miniprogram_card_keeps_pagepath(self):
+        """小程序卡片的 <url> 只是降级页，应保留 weappinfo.pagepath + appid。"""
+        normalize = self._module().WeChatBridge.normalize_message_content
+        raw = (
+            '<?xml version="1.0"?><msg><appmsg><title>抽卡分析</title>'
+            "<type>33</type><url>https://mp.weixin.qq.com/mp/waerrpage?appid=wx1</url>"
+            "<weappinfo><pagepath><![CDATA[pages/a/b.html?uid=1]]></pagepath>"
+            "<username>gh_1@app</username><appid>wx1</appid></weappinfo></appmsg></msg>"
+        )
+        out = normalize(raw)
+        self.assertIn("抽卡分析", out)
+        self.assertIn("pages/a/b.html?uid=1", out)
+        self.assertIn("appid=wx1", out)
+        self.assertNotIn("waerrpage", out)
+
+    def test_miniprogram_without_pagepath_falls_back_to_url(self):
+        normalize = self._module().WeChatBridge.normalize_message_content
+        raw = (
+            "<msg><appmsg><title>无路径</title><type>33</type>"
+            "<url>https://mp.weixin.qq.com/mp/waerrpage?appid=wx2</url></appmsg></msg>"
+        )
+        out = normalize(raw)
+        self.assertIn("无路径", out)
+        self.assertIn("waerrpage", out)
+
+    def test_link_card_ignores_empty_weappinfo(self):
+        normalize = self._module().WeChatBridge.normalize_message_content
+        raw = (
+            "<msg><appmsg><title>拼多多商品</title><type>5</type>"
+            "<url>https://mobile.yangkeduo.com/goods.html?ps=x</url>"
+            "<weappinfo><pagepath /></weappinfo></appmsg></msg>"
+        )
+        self.assertIn(
+            "https://mobile.yangkeduo.com/goods.html?ps=x", normalize(raw)
+        )
+
 
 class _FakeHistoryDb:
     """只实现启动水位初始化用到的三个接口（workdir / 会话列表 / 最新一条）。"""
