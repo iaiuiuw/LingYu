@@ -122,6 +122,15 @@ class BotConfig:
     # 同一群两次主动发言之间的最小间隔（秒）。
     proactive_per_group_cooldown: float = 1800.0
 
+    # ---- 自由活动（定时唤醒已有 Codex 会话）----
+    # 与上面的主动水群完全独立：默认关闭；启动后先等待一个随机间隔再触发。
+    free_activity_enabled: bool = False
+    # 相邻两次自由活动的随机间隔（秒）。默认 2–6 小时。
+    free_activity_interval_min: float = 7200.0
+    free_activity_interval_max: float = 21600.0
+    # 目标微信会话，每行一个；会话必须先已建立过 Codex thread。
+    free_activity_targets: str = ""
+
     # ---- 图像识别（需模型支持视觉）----
     # 关闭时图片只以「[图片]」文本形式进入上下文，不发送图片数据。
     vision_enabled: bool = False
@@ -305,6 +314,27 @@ class BotConfig:
         config.proactive_per_group_cooldown = max(
             0.0, float(config.proactive_per_group_cooldown)
         )
+        # 自由活动：最短 1 分钟，上限跟随下限；目标按行保存并去重。
+        config.free_activity_enabled = bool(config.free_activity_enabled)
+        config.free_activity_interval_min = max(
+            60.0, float(config.free_activity_interval_min)
+        )
+        config.free_activity_interval_max = max(
+            config.free_activity_interval_min, float(config.free_activity_interval_max)
+        )
+        raw_targets = config.free_activity_targets or ""
+        if isinstance(raw_targets, (list, tuple)):
+            target_items = [str(item) for item in raw_targets]
+        else:
+            target_items = str(raw_targets).splitlines()
+        seen_targets: set[str] = set()
+        normalized_targets: list[str] = []
+        for item in target_items:
+            target = str(item).strip()
+            if target and target not in seen_targets:
+                seen_targets.add(target)
+                normalized_targets.append(target)
+        config.free_activity_targets = "\n".join(normalized_targets)
         config.vision_enabled = bool(config.vision_enabled)
         config.vision_max_images = max(0, int(config.vision_max_images))
         # 链接解析参数。
@@ -375,6 +405,19 @@ class BotConfig:
     def recall_keyword_list(self) -> list[str]:
         """撤回指令词列表。"""
         return parse_recall_keywords(self.recall_keywords)
+
+    def free_activity_target_list(self) -> list[str]:
+        """自由活动目标会话；每行一个，兼容手改配置中的列表。"""
+        raw = self.free_activity_targets
+        items = raw if isinstance(raw, (list, tuple)) else str(raw or "").splitlines()
+        result: list[str] = []
+        seen: set[str] = set()
+        for item in items:
+            target = str(item).strip()
+            if target and target not in seen:
+                seen.add(target)
+                result.append(target)
+        return result
 
     def download_dir(self) -> Path:
         """链接下载目录：显式配置优先，否则用 %APPDATA%\\lingyu\\downloads。"""

@@ -411,6 +411,10 @@ class CodexAgentClient:
         self._config = config
         self._session_key = session_key or "default"
 
+    def has_session(self) -> bool:
+        """是否已有可唤醒的 Codex thread；自由活动不会自动新建。"""
+        return bool(self._load_session_id())
+
     def has_active_turn(self) -> bool:
         thread_id = self._load_session_id()
         if not thread_id:
@@ -461,6 +465,42 @@ class CodexAgentClient:
                 handle.write(f"{time.strftime('%Y-%m-%d %H:%M:%S')} {message}\n")
         except OSError:
             pass
+
+    @staticmethod
+    def _free_activity_prompt(
+        config: BotConfig, chat_name: str, is_group: bool
+    ) -> str:
+        """自由活动的极简暗号；具体行为由工作区 skill 定义。"""
+        kind = "群" if is_group else "私"
+        transport = "Http" if config.agent_reply_transport == "http" else "Mcp"
+        return f"[自由活动]\n[wx:{kind}] {chat_name}\n[r:{transport}]"
+
+    async def free_activity(self, chat_name: str, *, is_group: bool = False) -> bool:
+        """唤醒该会话已有的 Codex thread；没有旧 thread 时明确跳过。"""
+        workspace = Path(self._config.agent_workspace).expanduser()
+        if not self._config.agent_enabled or not self._config.agent_self_reply:
+            self._debug("free activity skipped: agent self-reply is disabled")
+            return False
+        if not workspace.is_dir():
+            self._debug(f"free activity skipped: workspace missing {workspace}")
+            return False
+        thread_id = self._load_session_id()
+        if not thread_id:
+            self._debug(f"free activity skipped: no existing thread for {self._session_key!r}")
+            return False
+        conn = self._connection(workspace)
+        state = conn._turns.get(thread_id)
+        if state and state.get("status") == "inProgress":
+            self._debug(f"free activity skipped: thread busy {thread_id}")
+            return False
+        prompt = self._free_activity_prompt(self._config, chat_name, is_group)
+        try:
+            await conn.run(thread_id, prompt, "")
+        except Exception as exc:  # noqa: BLE001 - 单次唤醒失败不应杀掉调度器
+            self._debug(f"free activity failed thread={thread_id}: {exc}")
+            return False
+        self._debug(f"free activity completed thread={thread_id} chat={chat_name!r}")
+        return True
 
     @staticmethod
     def _prompt(config: BotConfig, kwargs: dict[str, Any], messages: list[dict[str, Any]]) -> tuple[str, str]:

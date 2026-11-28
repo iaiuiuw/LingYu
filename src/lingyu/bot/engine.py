@@ -187,6 +187,7 @@ class BotEngine:
 
         self._consume_task: asyncio.Task | None = None
         self._proactive_task: asyncio.Task | None = None
+        self._free_activity_task: asyncio.Task | None = None
         self._running = False
         self._active_agent_tasks: set[asyncio.Task] = set()
         self._active_agent_by_chat: dict[str, asyncio.Task] = {}
@@ -285,6 +286,7 @@ class BotEngine:
         self._adapter.add_message_listener(self._enqueue)
         self._consume_task = asyncio.create_task(self._consume())
         self._proactive_task = asyncio.create_task(self._proactive_loop())
+        self._free_activity_task = asyncio.create_task(self._free_activity_loop())
         self._log("info", "自动回复已开启。")
 
     async def stop(self) -> None:
@@ -296,7 +298,7 @@ class BotEngine:
             self._webhook_server.shutdown()
             self._webhook_server = None
         self._adapter.remove_message_listener(self._enqueue)
-        for attr in ("_consume_task", "_proactive_task"):
+        for attr in ("_consume_task", "_proactive_task", "_free_activity_task"):
             task = getattr(self, attr)
             if task is not None:
                 task.cancel()
@@ -1437,6 +1439,127 @@ class BotEngine:
             config.allow_send_dirs = existing + (resolved,)
         except Exception:  # 配置不可写时静默：发送时会给出明确错误
             pass
+
+    # ------------------------------------------------------------------ 自由活动
+
+    async def _free_activity_loop(self) -> None:
+        """定时唤醒已有 Codex thread；默认关闭，启动后先等待随机间隔。"""
+        while self._running:
+            if not self._config.free_activity_enabled:
+                await asyncio.sleep(5)
+                continue
+            delay = random.uniform(
+                self._config.free_activity_interval_min,
+                self._config.free_activity_interval_max,
+            )
+            self._log(
+                "info",
+                f"自由活动已排期：约 {max(1, round(delay / 60))} 分钟后检查。",
+            )
+            await asyncio.sleep(delay)
+            if not self._running:
+                break
+            if not self._config.free_activity_enabled:
+                continue
+            try:
+                await self._free_activity_tick()
+            except Exception as exc:  # 兜底：单次异常不影响后续调度
+                self._log("error", f"自由活动检查异常：{exc}")
+
+    def _free_activity_target_from_observed(
+        self, target: str
+    ) -> tuple[str, str, bool] | None:
+        matches: dict[str, MessageRecord] = {}
+        for key, record in list(self._last_inbound.items()):
+            names = {key, record.chat, record.chat_id}
+            if target in {str(name).strip() for name in names if str(name).strip()}:
+                matches[key] = record
+        if len(matches) != 1:
+            return None
+        key, record = next(iter(matches.items()))
+        return key, record.chat or key, bool(record.is_group)
+
+    def _free_activity_target_from_contacts(
+        self, target: str
+    ) -> tuple[str, str, bool] | None:
+        search = getattr(self._adapter, "search_contact", None)
+        if not callable(search):
+            return None
+        try:
+            result = search(target, limit=20)
+        except TypeError:
+            result = search(target)
+        except Exception as exc:  # noqa: BLE001 - 查询失败按未找到处理
+            self._log("debug", f"自由活动目标查询失败「{target}」：{exc}")
+            return None
+        if not bool(getattr(result, "ok", True)):
+            error = getattr(result, "error", None)
+            message = error.get("message") if isinstance(error, dict) else str(error or "")
+            self._log("debug", f"自由活动目标查询失败「{target}」：{message or '未知原因'}")
+            return None
+        exact: dict[str, Any] = {}
+        for item in getattr(result, "candidates", []) or []:
+            name = str(getattr(item, "name", "") or "").strip()
+            username = str(getattr(item, "username", "") or "").strip()
+            if target not in {name, username}:
+                continue
+            key = username or name
+            if key:
+                exact[key] = item
+        if len(exact) != 1:
+            return None
+        item = next(iter(exact.values()))
+        name = str(getattr(item, "name", "") or target).strip() or target
+        username = str(getattr(item, "username", "") or name).strip() or name
+        return username, name, bool(getattr(item, "is_group", False))
+
+    def _free_activity_candidates(self) -> list[tuple[CodexAgentClient, str, bool]]:
+        """解析目标，只保留已有且当前空闲的 Codex thread。"""
+        candidates: list[tuple[CodexAgentClient, str, bool]] = []
+        for target in self._config.free_activity_target_list():
+            direct = CodexAgentClient(self._config, session_key=target)
+            resolved = None
+            if direct.has_session():
+                resolved = (target, target, target.endswith("@chatroom"))
+            else:
+                resolved = self._free_activity_target_from_observed(target)
+                if resolved is None:
+                    resolved = self._free_activity_target_from_contacts(target)
+            if resolved is None:
+                self._log("warning", f"自由活动目标「{target}」未唯一匹配到微信会话，已跳过。")
+                continue
+            key, chat_name, is_group = resolved
+            client = direct if key == target else CodexAgentClient(self._config, session_key=key)
+            if not client.has_session():
+                self._log(
+                    "warning",
+                    f"自由活动目标「{chat_name}」没有现成 Codex thread，已跳过（不会新建）。",
+                )
+                continue
+            if client.has_active_turn():
+                self._log("debug", f"自由活动目标「{chat_name}」正在处理其它 turn，已跳过。")
+                continue
+            candidates.append((client, chat_name, is_group))
+        return candidates
+
+    async def _free_activity_tick(self) -> None:
+        """一次自由活动：随机挑选一个目标，唤醒它已有的 thread。"""
+        if not (self._config.agent_enabled and self._config.agent_self_reply):
+            self._log("warning", "自由活动需要先开启「使用本机 Codex + 纯触发模式」。")
+            return
+        if self._in_quiet_hours(time.time()):
+            return
+        if not self._config.free_activity_target_list():
+            self._log("warning", "自由活动已开启，但目标会话为空。")
+            return
+        candidates = self._free_activity_candidates()
+        if not candidates:
+            self._log("warning", "自由活动本次没有可用的目标 thread。")
+            return
+        client, chat_name, is_group = random.choice(candidates)
+        self._log("info", f"自由活动正在唤醒 [{chat_name}]。")
+        if await client.free_activity(chat_name, is_group=is_group):
+            self._log("info", f"自由活动完成 [{chat_name}]。")
 
     # ------------------------------------------------------------------ 主动参与
 
