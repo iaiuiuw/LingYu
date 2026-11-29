@@ -8,6 +8,7 @@ import json
 import os
 import shutil
 import time
+from datetime import datetime
 from pathlib import Path
 from typing import Any
 
@@ -503,6 +504,23 @@ class CodexAgentClient:
         return True
 
     @staticmethod
+    def _event_meta_lines(kwargs: dict[str, Any]) -> list[str]:
+        """Stable event metadata added to the Codex trigger prompt."""
+        lines: list[str] = []
+        timestamp = kwargs.get("timestamp")
+        if timestamp is not None:
+            try:
+                at = datetime.fromtimestamp(float(timestamp)).astimezone()
+                lines.append(f"[t:{at.isoformat(timespec='seconds')}]")
+            except (TypeError, ValueError, OSError):
+                pass
+        for marker, key in (("mid", "message_id"), ("cid", "chat_id")):
+            value = " ".join(str(kwargs.get(key) or "").split())[:300]
+            if value:
+                lines.append(f"[{marker}:{value}]")
+        return lines
+
+    @staticmethod
     def _prompt(config: BotConfig, kwargs: dict[str, Any], messages: list[dict[str, Any]]) -> tuple[str, str]:
         pending = next((item for item in reversed(messages) if item.get("role") == "user"), None)
         if pending is None:
@@ -513,7 +531,11 @@ class CodexAgentClient:
         chat_name = str(kwargs.get("chat_name") or "")
         sender = str(kwargs.get("sender") or "")
         kind = "群" if kwargs.get("is_group") else "私"
-        prompt = f"[wx:{kind}] {chat_name}|{sender}\n{content}"
+        header = f"[wx:{kind}] {chat_name}|{sender}"
+        metadata = CodexAgentClient._event_meta_lines(kwargs)
+        if metadata:
+            header += "\n" + "\n".join(metadata)
+        prompt = f"{header}\n{content}"
         if kwargs.get("voice_path"):
             prompt += f"\n[v:{kwargs['voice_path']}]"
         if kwargs.get("file_token"):
@@ -584,7 +606,22 @@ class CodexAgentClient:
         if not state or state.get("status") != "inProgress":
             return False
         kind = "群" if record.is_group else "私"
-        prompt = f"[wx:{kind}] {record.chat}|{record.sender}\n{record.content}"
+        header = f"[wx:{kind}] {record.chat}|{record.sender}"
+        message_id = record.message_id or (
+            "local-"
+            + hashlib.sha256(
+                f"{record.chat_id or record.chat}|{record.timestamp or ''}|"
+                f"{record.content}|{record.sender}".encode("utf-8")
+            ).hexdigest()[:20]
+        )
+        metadata = self._event_meta_lines({
+            "timestamp": record.timestamp,
+            "message_id": message_id,
+            "chat_id": record.chat_id or record.chat,
+        })
+        if metadata:
+            header += "\n" + "\n".join(metadata)
+        prompt = f"{header}\n{record.content}"
         if record.voice_path:
             prompt += f"\n[v:{record.voice_path}]"
         if getattr(record, "file_token", ""):

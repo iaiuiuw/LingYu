@@ -39,6 +39,25 @@ class AgentSessionTests(unittest.IsolatedAsyncioTestCase):
         self.assertEqual(prompt, "[wx:群] 群聊|Alice\nhello\n[r:Http]")
         self.assertEqual(image, "")
 
+    async def test_prompt_includes_lingyu_event_metadata(self):
+        config = BotConfig(agent_reply_transport="http")
+        prompt, _ = CodexAgentClient._prompt(
+            config,
+            {
+                "chat_name": "群聊",
+                "sender": "Alice",
+                "is_group": True,
+                "chat_id": "room-1",
+                "message_id": "msg-9",
+                "timestamp": 1790000000.0,
+            },
+            [{"role": "user", "content": "hello"}],
+        )
+        self.assertIn("[t:", prompt)
+        self.assertIn("[mid:msg-9]", prompt)
+        self.assertIn("[cid:room-1]", prompt)
+        self.assertIn("\nhello\n[r:Http]", prompt)
+
     async def test_failed_turn_reopens_in_new_thread_and_saves_id(self):
         with tempfile.TemporaryDirectory() as tmp:
             mapping = Path(tmp) / "sessions.json"

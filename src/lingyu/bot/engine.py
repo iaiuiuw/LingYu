@@ -23,6 +23,7 @@ from __future__ import annotations
 
 import asyncio
 import base64
+import hashlib
 import random
 import threading
 import time
@@ -1002,10 +1003,17 @@ class BotEngine:
             messages.append({"role": "user", "content": text})
         return messages
 
+    @staticmethod
+    def _fallback_message_id(record: MessageRecord, chat_key: str) -> str:
+        """Stable local ID when the bridge did not provide a message ID."""
+        raw = f"{chat_key}|{record.timestamp or ''}|{record.content}|{record.sender}"
+        return "local-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
+
     async def _trigger_codex(
         self, record: MessageRecord, agent_client: CodexAgentClient | None = None
     ) -> None:
         chat_key = self._chat_key(record)
+        message_id = record.message_id or self._fallback_message_id(record, chat_key)
         client = agent_client or CodexAgentClient(self._config, session_key=chat_key)
         self._active_agent_by_chat[chat_key] = asyncio.current_task()
         self._active_agent_clients[chat_key] = client
@@ -1017,6 +1025,9 @@ class BotEngine:
                 chat_name=record.chat,
                 sender=record.sender,
                 is_group=record.is_group,
+                timestamp=record.timestamp or time.time(),
+                message_id=message_id,
+                chat_id=record.chat_id or record.chat,
                 voice_path=record.voice_path,
                 file_token=record.file_token,
                 file_name=record.file_name,
