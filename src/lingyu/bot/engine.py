@@ -48,6 +48,7 @@ from .links import (
 )
 from .llm import LLMClient, LLMError
 from .agent import CodexAgentClient, close_agent_connections
+from .dsh_agent import DshAgentClient, close_dsh_processes
 
 
 def _format_file_size(size: int) -> str:
@@ -212,7 +213,7 @@ class BotEngine:
         self._running = False
         self._active_agent_tasks: set[asyncio.Task] = set()
         self._active_agent_by_chat: dict[str, asyncio.Task] = {}
-        self._active_agent_clients: dict[str, CodexAgentClient] = {}
+        self._active_agent_clients: dict[str, Any] = {}
 
         self._date_key = time.strftime("%Y-%m-%d")
         self.reply_count_today = 0
@@ -272,8 +273,9 @@ class BotEngine:
 
     def update_config(self, config: BotConfig) -> None:
         """界面保存配置后热替换（下次处理即生效）。"""
+        provider_changed = config.agent_provider != self._config.agent_provider
         self._config = config
-        if not config.agent_enabled or not config.agent_self_reply:
+        if provider_changed or not config.agent_enabled or not config.agent_self_reply:
             for task in list(self._active_agent_tasks):
                 task.cancel()
             self._active_agent_tasks.clear()
@@ -383,6 +385,7 @@ class BotEngine:
         self._active_agent_by_chat.clear()
         self._active_agent_clients.clear()
         await close_agent_connections()
+        await close_dsh_processes()
         for task in list(self._download_tasks):
             task.cancel()
         self._download_tasks.clear()
@@ -419,9 +422,9 @@ class BotEngine:
                                 continue
                             self._log(
                                 "warning",
-                                f"活动 Codex turn 引导失败，改为重新处理 [{record.chat}]",
+                                f"活动 Agent turn 引导失败，改为重新处理 [{record.chat}]",
                             )
-                    client = CodexAgentClient(self._config, session_key=key)
+                    client = self._make_agent_client(key)
                     task = asyncio.create_task(
                         self._handle(record, agent_client=client)
                     )
@@ -1003,6 +1006,11 @@ class BotEngine:
             messages.append({"role": "user", "content": text})
         return messages
 
+    def _make_agent_client(self, session_key: str) -> Any:
+        if self._config.agent_provider == "dsh":
+            return DshAgentClient(self._config, session_key=session_key)
+        return CodexAgentClient(self._config, session_key=session_key)
+
     @staticmethod
     def _fallback_message_id(record: MessageRecord, chat_key: str) -> str:
         """Stable local ID when the bridge did not provide a message ID."""
@@ -1010,11 +1018,11 @@ class BotEngine:
         return "local-" + hashlib.sha256(raw.encode("utf-8")).hexdigest()[:20]
 
     async def _trigger_codex(
-        self, record: MessageRecord, agent_client: CodexAgentClient | None = None
+        self, record: MessageRecord, agent_client: Any | None = None
     ) -> None:
         chat_key = self._chat_key(record)
         message_id = record.message_id or self._fallback_message_id(record, chat_key)
-        client = agent_client or CodexAgentClient(self._config, session_key=chat_key)
+        client = agent_client or self._make_agent_client(chat_key)
         self._active_agent_by_chat[chat_key] = asyncio.current_task()
         self._active_agent_clients[chat_key] = client
         self.last_trigger_at = time.time()
@@ -1132,11 +1140,11 @@ class BotEngine:
         username = str(getattr(item, "username", "") or name).strip() or name
         return username, name, bool(getattr(item, "is_group", False))
 
-    def _free_activity_candidates(self) -> list[tuple[CodexAgentClient, str, bool]]:
-        """解析目标，只保留已有且当前空闲的 Codex thread。"""
-        candidates: list[tuple[CodexAgentClient, str, bool]] = []
+    def _free_activity_candidates(self) -> list[tuple[Any, str, bool]]:
+        """解析目标，只保留已有且当前空闲的 Agent 会话。"""
+        candidates: list[tuple[Any, str, bool]] = []
         for target in self._config.free_activity_target_list():
-            direct = CodexAgentClient(self._config, session_key=target)
+            direct = self._make_agent_client(target)
             resolved = None
             if direct.has_session():
                 resolved = (target, target, target.endswith("@chatroom"))
@@ -1151,11 +1159,7 @@ class BotEngine:
                 )
                 continue
             key, chat_name, is_group = resolved
-            client = (
-                direct
-                if key == target
-                else CodexAgentClient(self._config, session_key=key)
-            )
+            client = direct if key == target else self._make_agent_client(key)
             if not client.has_session():
                 self._log(
                     "warning",
@@ -1175,7 +1179,7 @@ class BotEngine:
         """一次自由活动：随机挑选一个目标，唤醒它已有的 thread。"""
         if not (self._config.agent_enabled and self._config.agent_self_reply):
             self._log(
-                "warning", "自由活动需要先开启「使用本机 Codex + 纯触发模式」。"
+                "warning", "自由活动需要先开启「使用本机 Agent + 纯触发模式」。"
             )
             return
         if not self._config.free_activity_target_list():

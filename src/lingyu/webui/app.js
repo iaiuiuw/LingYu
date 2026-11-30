@@ -59,6 +59,9 @@ function bindDraftToControls() {
       } else if (minuteField) {
         draft[key] = Math.max(0, Number(el.value || 0) * 60);
       } else draft[key] = el.value;
+      if (key === "agent_provider") {
+        syncAgentFields();
+      }
       if (key === "enabled") {
         // 聊天总开关本身就是「应用」动作：不需要再点「保存设置」。
         saveAll()
@@ -95,6 +98,7 @@ function bindDraftToControls() {
   });
 
   syncPlatformFields();
+  syncAgentFields();
 
   // 作用范围 segmented
   const scope = draft.all_groups ? "all" : "custom";
@@ -174,10 +178,18 @@ $$(".seg").forEach((b) => {
   });
 });
 
+// ---------------- 本地 Agent ----------------
+function syncAgentFields() {
+  const provider = draft?.agent_provider === "dsh" ? "dsh" : "codex";
+  $$("[data-agent-provider]").forEach((el) => {
+    el.style.display = el.dataset.agentProvider === provider ? "" : "none";
+  });
+}
+
 // ---------------- 保存 ----------------
 async function saveAll() {
   collectDraft();
-  const restartFields = ["agent_workspace", "agent_session_file", "agent_reply_transport", "agent_sandbox_mode", "webhook_port", "webhook_token", "allow_send_dirs"];
+  const restartFields = ["agent_provider", "agent_workspace", "agent_command", "dsh_command", "dsh_profile", "agent_session_file", "dsh_session_file", "agent_reply_transport", "agent_sandbox_mode", "webhook_port", "webhook_token", "allow_send_dirs"];
   const restartNeeded = restartFields.some((key) => draft[key] !== lastSavedConfig?.[key]);
   const state = await window.pywebview.api.save_config(draft);
   draft = state.config;

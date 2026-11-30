@@ -77,14 +77,19 @@ class BotConfig:
     max_tokens: int = 300
     timeout_seconds: float = 30.0
 
-    # ---- 本地 Codex Agent（默认关闭）----
-    # 开启后，普通回复请求交给本机 Codex，可在指定工作区内使用工具。
+    # ---- 本地 Agent（默认关闭）----
+    # 开启后，普通回复请求交给本机 Agent，可在指定工作区内使用工具。
     agent_enabled: bool = False
+    # 二选一：codex（App Server）或 dsh（headless --json）。
+    agent_provider: str = "codex"
     agent_self_reply: bool = False
     agent_workspace: str = ""
     agent_command: str = "codex"
+    dsh_command: str = "dsh"
+    dsh_profile: str = "headless"
     agent_timeout_seconds: float = 180.0
     agent_session_file: str = ""
+    dsh_session_file: str = ""
     # Codex 子进程的命令执行沙箱；full-access 由用户显式启用。
     agent_sandbox_mode: str = "danger-full-access"
     # 纯触发模式下由 Agent 发送消息的协议：mcp 或 http。
@@ -294,10 +299,15 @@ class BotConfig:
         # 本地 Codex Agent / Webhook。
         config.agent_enabled = bool(config.agent_enabled)
         config.agent_self_reply = bool(config.agent_self_reply)
+        provider = str(config.agent_provider or "codex").strip().lower()
+        config.agent_provider = provider if provider in {"codex", "dsh"} else "codex"
         config.agent_workspace = str(config.agent_workspace or "").strip()
         config.agent_command = str(config.agent_command or "codex").strip()
+        config.dsh_command = str(config.dsh_command or "dsh").strip()
+        config.dsh_profile = str(config.dsh_profile or "headless").strip().lower() or "headless"
         config.agent_timeout_seconds = max(10.0, float(config.agent_timeout_seconds))
         config.agent_session_file = str(config.agent_session_file or "").strip()
+        config.dsh_session_file = str(config.dsh_session_file or "").strip()
         config.agent_sandbox_mode = str(
             config.agent_sandbox_mode or "danger-full-access"
         ).strip().lower()
