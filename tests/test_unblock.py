@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+import subprocess
 import sys
 import tempfile
 import unittest
@@ -10,10 +11,17 @@ from pathlib import Path
 from lingyu.unblock import (
     bundled_root,
     has_zone_identifier,
+    integrity_level,
+    raise_integrity,
     unblock_bundled_assemblies,
+    unblock_low_integrity_assemblies,
 )
 
 _ZONE_BODY = "[ZoneTransfer]\nZoneId=3\n"
+
+#: 完整性级别 RID：Low=0x1000、Medium=0x2000。
+_LOW_RID = 0x1000
+_MEDIUM_RID = 0x2000
 
 
 def _mark(path: Path) -> None:
@@ -90,6 +98,67 @@ class UnblockBundledAssembliesTests(unittest.TestCase):
         """源码模式没有 _MEIPASS，应直接跳过而不是报错。"""
         if getattr(sys, "_MEIPASS", None) is None:
             self.assertIsNone(bundled_root())
+
+
+def _set_integrity(path: Path, level: str) -> bool:
+    """把测试文件设成指定完整性级别（模拟沙箱把目录降级）。"""
+    completed = subprocess.run(
+        ["icacls", str(path), "/setintegritylevel", level],
+        capture_output=True,
+        timeout=15,
+    )
+    return completed.returncode == 0
+
+
+@unittest.skipUnless(sys.platform == "win32", "仅 Windows 有强制完整性级别")
+class IntegrityLevelTests(unittest.TestCase):
+    def test_plain_file_is_not_low(self):
+        """没有显式标签的文件按默认 Medium 处理，不该被判成 Low。"""
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "plain.dll"
+            path.write_bytes(b"x")
+            self.assertNotEqual(integrity_level(path), _LOW_RID)
+
+    def test_missing_file_has_no_level(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertIsNone(integrity_level(Path(tmp) / "nope.dll"))
+
+    def test_low_integrity_file_is_raised(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            path = Path(tmp) / "low.dll"
+            path.write_bytes(b"x")
+            if not _set_integrity(path, "Low"):
+                self.skipTest("icacls 无法设置完整性级别")
+            self.assertEqual(integrity_level(path), _LOW_RID)
+
+            self.assertTrue(raise_integrity(path))
+
+            self.assertEqual(integrity_level(path), _MEDIUM_RID)
+
+    def test_bundle_repair_only_touches_low_assemblies(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            root = Path(tmp)
+            py_dir = root / "pythonnet" / "runtime"
+            py_dir.mkdir(parents=True)
+            low = py_dir / "Python.Runtime.dll"
+            fine = py_dir / "Other.dll"
+            for path in (low, fine):
+                path.write_bytes(b"x")
+            if not _set_integrity(low, "Low"):
+                self.skipTest("icacls 无法设置完整性级别")
+
+            self.assertEqual(unblock_low_integrity_assemblies(root), 1)
+
+            self.assertEqual(integrity_level(low), _MEDIUM_RID)
+            self.assertNotEqual(integrity_level(fine), _LOW_RID)
+            # 已经提回 Medium，再跑一次不该有动作。
+            self.assertEqual(unblock_low_integrity_assemblies(root), 0)
+
+    def test_missing_runtime_dir_returns_zero(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            self.assertEqual(
+                unblock_low_integrity_assemblies(Path(tmp) / "not-here"), 0
+            )
 
 
 if __name__ == "__main__":

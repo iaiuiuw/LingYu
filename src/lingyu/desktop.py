@@ -32,7 +32,7 @@ from .bot import BotConfig, BotEngine, default_config_path
 from .bridge import GuiBridge
 from .bot.llm import LLMClient, LLMError
 from .config import AdapterConfig
-from .unblock import unblock_bundled_assemblies
+from .unblock import unblock_bundled_assemblies, unblock_low_integrity_assemblies
 
 
 def webui_dir() -> Path:
@@ -898,8 +898,9 @@ def _prewarm_serial_imports() -> None:
 
     解法：让这两条导入在**没有任何并发导入**的阶段先行完成（命中 ``sys.modules``
     缓存后重复导入是空操作），死锁窗口即消失。必须在
-    :func:`unblock_bundled_assemblies` 之后（``import clr`` 要加载 .NET 程序集，
-    带「Internet 区域」标记会拒绝加载）且在 bootstrap 线程与
+    :func:`unblock_bundled_assemblies` / :func:`unblock_low_integrity_assemblies`
+    之后（``import clr`` 要加载 .NET 程序集，带「Internet 区域」标记或低完整性
+    标签都会被拒绝加载）且在 bootstrap 线程与
     ``webview.start()`` 之前调用。
 
     预热失败不阻断启动——真用到时会再报一次，这里只留痕便于回溯。
@@ -1001,6 +1002,9 @@ def run() -> None:
     # 从 zip 解压的冻结包会被打上「Internet 区域」标记，.NET 拒绝加载
     # 带标记的程序集 → pythonnet 起不来 → 黑屏。这里先自行清除。
     unblocked = unblock_bundled_assemblies()
+    # 目录被沙箱/安全软件降成「低完整性」时，其中的程序集同样会被 .NET
+    # 拒载；顺手把 pythonnet 的运行时 DLL 提回 Medium。
+    raised = unblock_low_integrity_assemblies()
 
     # 串行预热 win32ui / wechatauto / clr：启动期主线程（import clr）与
     # bootstrap 线程（import win32ui）并发导入会死锁，见函数内注释。
@@ -1026,6 +1030,8 @@ def run() -> None:
 
     if unblocked:
         print(f"已清除 {unblocked} 个内置程序集的 Internet 区域标记。")
+    if raised:
+        print(f"已把 {raised} 个低完整性程序集提回 Medium。")
 
     icon = window_icon()
     try:
@@ -1034,9 +1040,10 @@ def run() -> None:
         _show_fatal(
             "界面启动失败："
             f"{exc}\n\n"
-            "若提示无法加载 Python.Runtime.dll，通常是解压时文件被标记为"
-            "「来自 Internet」。请右键压缩包 → 属性 → 勾选「解除锁定」，"
-            "然后重新解压。"
+            "若提示无法加载 Python.Runtime.dll，通常是程序集被 Windows 判为"
+            "不可信：解压来的包，请右键压缩包 → 属性 → 勾选「解除锁定」后重新"
+            "解压；目录被沙箱/安全软件降为低完整性时，执行 icacls "
+            "\"<Python.Runtime.dll 路径>\" /setintegritylevel Medium。"
         )
         raise
     finally:
