@@ -7,6 +7,7 @@ import json
 import os
 import queue
 import shutil
+import sys
 import tempfile
 import threading
 import time
@@ -6375,5 +6376,304 @@ class DownloadRetryEngineTests(AsyncEngineTestCase):
         self.assertEqual(self.adapter.sent, [], "关掉开关后只写日志")
 
 
+class VoiceTranscriptFallbackTests(unittest.IsolatedAsyncioTestCase):
+    """媒体库缺语音时的回退：不等落库重试，用鼠标点微信「语音转文字」取内容。
+
+    覆盖四条路径：快路径成功→行为不变；提取为空→触发回退；回退成功→payload
+    含转写文本；回退失败→优雅退化回卡片占位符。UI 层用 mock 的 uia/gui 验证。
+    """
+
+    VOICE_XML = (
+        '<msg><voicemsg endflag="1" voiceformat="4" voicelength="10270" '
+        'length="17238" aeskey="k" voiceurl="u"/></msg>'
+    )
+    TRANSCRIPT = "就先来一个年终总结报告的PPT模板。"
+
+    @staticmethod
+    def _module():
+        import importlib.util
+
+        root = Path(__file__).resolve().parents[1]
+        module_file = root / "packaging" / "wechat_bridge.py"
+        spec = importlib.util.spec_from_file_location(
+            "packaged_wechat_bridge_voice", module_file
+        )
+        module = importlib.util.module_from_spec(spec)
+        spec.loader.exec_module(module)
+        return module
+
+    def _voice_msg(self, local_id=705):
+        return SimpleNamespace(
+            type="voice",
+            content=self.VOICE_XML,
+            local_id=local_id,
+            sender="六竹",
+            create_time=time.time(),
+        )
+
+    def _bridge(self, module, *, voice_path="", transcript=""):
+        bridge = module.WeChatBridge(target_groups=[], on_message=None)
+        bridge._backend = "wechatauto"
+        bridge._wx = SimpleNamespace(_gui=None)
+        bridge._extract_voice_file = lambda msg, chat_id: voice_path
+        calls = []
+
+        def _fake_ui(room_name, expect_seconds=None):
+            calls.append((room_name, expect_seconds))
+            return transcript
+
+        bridge._voice_transcript_via_ui = _fake_ui
+        return bridge, calls
+
+    async def _dispatch(self, bridge, msg, room_name="六竹"):
+        captured = []
+
+        async def on_msg(m):
+            captured.append(m)
+
+        bridge.on_message = on_msg
+        bridge._loop = asyncio.get_running_loop()
+        bridge._handle_message("iaiuiuw", msg, room_name=room_name)
+        for _ in range(25):
+            await asyncio.sleep(0.02)
+            if captured:
+                break
+        return captured
+
+    async def test_fast_path_success_keeps_behavior(self):
+        module = self._module()
+        bridge, calls = self._bridge(module, voice_path=r"C:\temp\v.silk")
+        captured = await self._dispatch(bridge, self._voice_msg())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].voice_path, r"C:\temp\v.silk")
+        self.assertEqual(captured[0].content, "[卡片消息]")
+        self.assertEqual(calls, [], "快路径成功时不应触发回退")
+
+    async def test_empty_extraction_triggers_fallback_with_transcript(self):
+        module = self._module()
+        bridge, calls = self._bridge(module, transcript=self.TRANSCRIPT)
+        captured = await self._dispatch(bridge, self._voice_msg())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].voice_path, "")
+        self.assertEqual(captured[0].content, f"[语音转文字] {self.TRANSCRIPT}")
+        self.assertEqual(
+            calls, [("六竹", 10)], "应把会话名与语音时长传给回退"
+        )
+
+    async def test_fallback_failure_degrades_gracefully(self):
+        module = self._module()
+        bridge, calls = self._bridge(module, transcript="")
+        captured = await self._dispatch(bridge, self._voice_msg())
+        self.assertEqual(len(captured), 1)
+        self.assertEqual(captured[0].voice_path, "")
+        self.assertEqual(captured[0].content, "[卡片消息]")
+
+    def test_voice_length_seconds_parsing(self):
+        module = self._module()
+        bridge = module.WeChatBridge(target_groups=[], on_message=None)
+        self.assertEqual(bridge._voice_length_seconds(self.VOICE_XML), 10)
+        self.assertEqual(
+            bridge._voice_length_seconds(
+                '<msg><voicemsg voicelength="3971"/></msg>'
+            ),
+            4,
+        )
+        self.assertIsNone(bridge._voice_length_seconds("<msg>text</msg>"))
+        self.assertIsNone(bridge._voice_length_seconds(None))
+
+    def test_transcript_suffix_and_duration_parsing(self):
+        module = self._module()
+        cls = module.WeChatBridge
+        self.assertEqual(
+            cls._voice_transcript_suffix(f'语音4"秒{self.TRANSCRIPT}'),
+            self.TRANSCRIPT,
+        )
+        self.assertEqual(
+            cls._voice_transcript_suffix("语音4″秒就先来一个。"), "就先来一个。"
+        )
+        self.assertEqual(cls._voice_transcript_suffix('语音4"秒未播放'), "")
+        self.assertEqual(cls._voice_transcript_suffix("语音12″秒"), "")
+        self.assertEqual(cls._voice_transcript_suffix(""), "")
+        self.assertEqual(cls._voice_name_seconds("语音4″秒xx"), 4)
+        self.assertIsNone(cls._voice_name_seconds("文本消息"))
+
+    # ---------------------------------------------------------------- UI 层
+
+    @staticmethod
+    def _fake_ui_objects(initial_name='语音4"秒未播放'):
+        class _Rect:
+            def __init__(self, left, top, right, bottom):
+                self.left, self.top, self.right, self.bottom = (
+                    left,
+                    top,
+                    right,
+                    bottom,
+                )
+
+        class _Ctrl:
+            ClassName = "mmui::ChatVoiceItemView"
+            IsOffscreen = False
+
+            def __init__(self, name, rect):
+                self.Name = name
+                self.BoundingRectangle = rect
+
+        class _Menu:
+            BoundingRectangle = _Rect(345, 161, 497, 193)
+
+        class _List:
+            def __init__(self, items, bounds):
+                self._items, self._bounds = items, bounds
+
+            def GetChildren(self):
+                return list(self._items)
+
+            BoundingRectangle = property(lambda self: self._bounds)
+
+        class _UIA:
+            def __init__(self):
+                self.voice = _Ctrl(initial_name, _Rect(275, 128, 791, 184))
+                self.list = _List([self.voice], _Rect(275, 95, 791, 405))
+                self.actions = []
+
+            def _message_list(self):
+                return self.list
+
+            def current_chat(self):
+                return "六竹"
+
+            def open_chat(self, who):
+                self.actions.append(("open", who))
+                return True
+
+            def _set_cursor(self, x, y):
+                self.actions.append(("cursor", x, y))
+
+            def _right_click(self):
+                self.actions.append(("right",))
+
+            def _left_click(self):
+                self.actions.append(("left",))
+
+            def _mouse_wheel(self, delta):
+                self.actions.append(("wheel", delta))
+
+            def _uia_find_menu_item(self, name_sub):
+                return _Menu()
+
+            def _uia_click_menu_item(self, ctrl):
+                self.actions.append(("menu",))
+                return True
+
+        uia = _UIA()
+        gui = SimpleNamespace(_get_uia=lambda: uia)
+        return uia, gui
+
+    def _ui_bridge(self, module, uia, gui):
+        bridge = module.WeChatBridge(target_groups=[], on_message=None)
+        bridge._backend = "wechatauto"
+        bridge._wx = SimpleNamespace(_gui=gui)
+        bridge.VOICE_UI_POLL_INTERVAL = 0.02
+        bridge.VOICE_UI_SCROLL_SETTLE = 0.0
+        bridge.VOICE_UI_RESULT_TIMEOUT = 0.5
+        return bridge
+
+    @staticmethod
+    def _fake_wechatauto_lock():
+        """假的 wechatauto.utils.lock 模块表。
+
+        真包在 import 时会用 TextIOWrapper 重包 sys.stdout（wechatauto/logger.py），
+        pytest 捕获下包装器被回收时会连带关掉捕获文件；单测用替身避开。
+        """
+        import types as _types
+
+        class _ProcLock:
+            def acquire(self, timeout=None):
+                return True
+
+            def release(self):
+                pass
+
+        class _Acquire:
+            def __enter__(self):
+                return None
+
+            def __exit__(self, *exc):
+                return False
+
+        class _LockManager:
+            process_lock = _ProcLock()
+            acquire = staticmethod(lambda: _Acquire())
+
+        lock_mod = _types.ModuleType("wechatauto.utils.lock")
+        lock_mod.LockManager = _LockManager
+        return {
+            "wechatauto": _types.ModuleType("wechatauto"),
+            "wechatauto.utils": _types.ModuleType("wechatauto.utils"),
+            "wechatauto.utils.lock": lock_mod,
+        }
+
+    def test_ui_fallback_reads_transcript_from_uia_name(self):
+        module = self._module()
+        uia, gui = self._fake_ui_objects()
+        bridge = self._ui_bridge(module, uia, gui)
+
+        def _click(ctrl):
+            # 模拟微信转写完成、结果回写气泡 Name
+            uia.actions.append(("menu",))
+            uia.voice.Name = f'语音4"秒{self.TRANSCRIPT}'
+            return True
+
+        uia._uia_click_menu_item = _click
+        with mock.patch.object(
+            module, "_ensure_wechat_foreground", lambda gui, timeout=1.5: True
+        ), mock.patch.dict(sys.modules, self._fake_wechatauto_lock()):
+            out = bridge._voice_transcript_via_ui("六竹", 4)
+        self.assertEqual(out, self.TRANSCRIPT)
+        self.assertIn(("right",), uia.actions)
+        self.assertIn(("menu",), uia.actions)
+
+    def test_ui_fallback_reuses_existing_transcript_without_click(self):
+        module = self._module()
+        uia, gui = self._fake_ui_objects(f'语音4"秒{self.TRANSCRIPT}')
+        bridge = self._ui_bridge(module, uia, gui)
+        with mock.patch.object(
+            module, "_ensure_wechat_foreground", lambda gui, timeout=1.5: True
+        ), mock.patch.dict(sys.modules, self._fake_wechatauto_lock()):
+            out = bridge._voice_transcript_via_ui("六竹", 4)
+        self.assertEqual(out, self.TRANSCRIPT)
+        self.assertNotIn(("right",), uia.actions)
+
+    def test_ui_fallback_degrades_to_ocr_when_uia_has_no_text(self):
+        module = self._module()
+        uia, gui = self._fake_ui_objects()
+        bridge = self._ui_bridge(module, uia, gui)
+        bridge._ocr_voice_transcript = lambda rect: "回微信只是用淋浴就好了"
+        with mock.patch.object(
+            module, "_ensure_wechat_foreground", lambda gui, timeout=1.5: True
+        ), mock.patch.dict(sys.modules, self._fake_wechatauto_lock()):
+            out = bridge._voice_transcript_via_ui("六竹", 4)
+        self.assertEqual(out, "回微信只是用淋浴就好了")
+
+    def test_ui_fallback_returns_empty_when_no_voice_bubble(self):
+        module = self._module()
+        uia, gui = self._fake_ui_objects()
+        uia.list = type(uia.list)([], uia.list._bounds)
+        bridge = self._ui_bridge(module, uia, gui)
+        with mock.patch.object(
+            module, "_ensure_wechat_foreground", lambda gui, timeout=1.5: True
+        ), mock.patch.dict(sys.modules, self._fake_wechatauto_lock()):
+            self.assertEqual(bridge._voice_transcript_via_ui("六竹", 4), "")
+
+    def test_fallback_skipped_on_other_backends(self):
+        module = self._module()
+        bridge = module.WeChatBridge(target_groups=[], on_message=None)
+        bridge._backend = "wxauto4"
+        bridge._wx = None
+        self.assertEqual(bridge._voice_transcript_via_ui("六竹", 4), "")
+
+
+if __name__ == "__main__":
+    unittest.main()
 if __name__ == "__main__":
     unittest.main()

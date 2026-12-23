@@ -1262,6 +1262,21 @@ class WeChatBridge:
     IDENTITY_REFRESH_SECONDS = 60.0
     # 无名群兜底名里最多拼几个成员昵称（微信界面上也是截断显示的，拼太多反而对不上）。
     ROOM_NAME_MEMBER_LIMIT = 3
+    #: 「语音转文字」鼠标回退的总时间预算（秒）。微信转写一般几秒内完成，
+    #: 留余量给慢会话/慢机器；超时按失败处理，优雅退化回现状。
+    VOICE_UI_FALLBACK_TIMEOUT = 45.0
+    #: 点击「语音转文字」后等待转写结果回写气泡的上限（秒）。
+    VOICE_UI_RESULT_TIMEOUT = 15.0
+    #: 等待转写结果期间的轮询间隔（秒）。
+    VOICE_UI_POLL_INTERVAL = 0.8
+    #: 滚动消息列表后等待列表稳定再读取 UIA 的间隔（秒）。
+    VOICE_UI_SCROLL_SETTLE = 0.5
+
+    # 语音气泡的 UIA Name：转写前形如 ``语音4"秒未播放``；点「语音转文字」后
+    # 微信 4.x 会把转写结果追加在时长后面（如 ``语音4"秒就先来一个年终总结…``）。
+    _VOICE_NAME_RE = re.compile(r'^语音\s*([\d.]+)\s*["″＂]秒')
+    # 消息库 <voicemsg> 里的 voicelength（毫秒），用于和 UI 气泡时长匹配。
+    _VOICE_LENGTH_RE = re.compile(r'voicelength="(\d+)"')
 
     # 这些账号的消息不参与私聊自动回复（公众号/系统号/文件传输助手等）
     IGNORED_PRIVATE_ACCOUNTS = {
@@ -2226,6 +2241,15 @@ class WeChatBridge:
             voice_path = ""
             if message_type == "voice":
                 voice_path = self._extract_voice_file(msg, chat_id)
+                if not voice_path:
+                    # 微信把语音 BLOB 异步写进媒体库，未落库时不等回库重试：
+                    # 直接用鼠标点微信的「语音转文字」读转写结果（2026-12-23
+                    # 六竹决定）。失败时优雅退化：content 维持卡片占位符。
+                    transcript = self._voice_transcript_via_ui(
+                        room_name, self._voice_length_seconds(raw_content)
+                    )
+                    if transcript:
+                        content = f"[语音转文字] {transcript}"
             # lingyu 新增：图片消息提取到本地，供视觉模型识别。
             image_path = ""
             if message_type == "image":
@@ -2349,6 +2373,384 @@ class WeChatBridge:
         except Exception as exc:
             logger.warning(f"[微信] 提取语音文件失败: {exc}")
         return ""
+
+    def _voice_length_seconds(self, raw_content: str) -> int | None:
+        """解析语音消息 XML 里的语音时长（秒），用于匹配微信气泡。"""
+        match = self._VOICE_LENGTH_RE.search(str(raw_content or ""))
+        if not match:
+            return None
+        try:
+            return max(1, round(int(match.group(1)) / 1000))
+        except (TypeError, ValueError):
+            return None
+
+    @classmethod
+    def _voice_transcript_suffix(cls, item_name: str) -> str:
+        """剥掉语音气泡 UIA Name 的 ``语音N″秒`` 前缀，返回转写部分。
+
+        「未转写」（``未播放`` 或前缀后无内容）时返回空串。
+        """
+        text = str(item_name or "").strip()
+        match = cls._VOICE_NAME_RE.match(text)
+        if match:
+            text = text[match.end():].strip()
+        if not text or text == "未播放":
+            return ""
+        return text
+
+    @classmethod
+    def _voice_name_seconds(cls, item_name: str) -> int | None:
+        """解析语音气泡 Name 上标注的时长（秒）；解析不出返回 None。"""
+        match = cls._VOICE_NAME_RE.match(str(item_name or "").strip())
+        if not match:
+            return None
+        try:
+            return max(1, round(float(match.group(1))))
+        except (TypeError, ValueError):
+            return None
+
+    def _voice_transcript_via_ui(
+        self, room_name: str, expect_seconds: int | None = None
+    ) -> str:
+        """媒体库找不到语音时的回退：用鼠标点微信「语音转文字」读转写。
+
+        微信电脑版把语音 BLOB 异步写进 ``media_*.db``，延迟不固定；未落库时
+        ``_extract_voice_file`` 只能返回空。此时不等回库重试，直接操作微信
+        窗口：右键目标会话最近一条语音气泡 → 菜单点「语音转文字」→ 从该消息
+        项的 UIA Name 读转写结果（UIA 拿不到文本时降级为气泡区域 OCR）。
+        只在快路径为空时触发；任一步失败或整体超时返回空串，优雅退化回现状，
+        不打断消息处理。
+        """
+        if self._backend != "wechatauto":
+            return ""
+        name = str(room_name or "").strip()
+        gui = getattr(self._wx, "_gui", None) if self._wx is not None else None
+        if not name or gui is None:
+            return ""
+        deadline = time.monotonic() + self.VOICE_UI_FALLBACK_TIMEOUT
+        try:
+            if not _ensure_wechat_foreground(gui):
+                logger.warning(
+                    f"[微信] 语音转文字回退：微信窗口未置前，跳过 [{name}]"
+                )
+                return ""
+            uia = gui._get_uia()
+            if uia is None:
+                logger.warning(
+                    f"[微信] 语音转文字回退：UIA 对象不可用，跳过 [{name}]"
+                )
+                return ""
+            # 与发送路径串行（SendMsg 同一把 UI 锁），避免鼠标抢窗口；
+            # 拿不到锁按本轮失败处理。
+            from wechatauto.utils.lock import LockManager
+
+            remaining = deadline - time.monotonic()
+            if not LockManager.process_lock.acquire(
+                timeout=max(1.0, min(10.0, remaining))
+            ):
+                logger.warning(
+                    f"[微信] 语音转文字回退：等待 UI 锁超时，跳过 [{name}]"
+                )
+                return ""
+            LockManager.process_lock.release()
+            with LockManager.acquire():
+                if time.monotonic() >= deadline:
+                    return ""
+                return self._voice_transcript_via_ui_locked(
+                    uia, name, expect_seconds, deadline
+                )
+        except Exception as exc:
+            logger.warning(f"[微信] 语音转文字回退失败: {exc}")
+            return ""
+
+    def _voice_transcript_via_ui_locked(
+        self, uia, room_name: str, expect_seconds: int | None, deadline: float
+    ) -> str:
+        """持有 UI 锁后的回退主体：开会话 → 定位语音气泡 → 转写 → 读取。"""
+        if not self._uia_chat_is_current(uia.current_chat() or "", room_name):
+            logger.info(
+                f"[微信] 语音转文字回退：打开目标会话 [{room_name}]"
+            )
+            if not uia.open_chat(room_name):
+                logger.warning(
+                    f"[微信] 语音转文字回退：打开目标会话失败 [{room_name}]"
+                )
+                return ""
+            time.sleep(0.6)
+        item = self._ensure_voice_item_visible(uia, expect_seconds, deadline)
+        if item is None:
+            logger.warning(
+                f"[微信] 语音转文字回退：未找到语音气泡 [{room_name}]"
+            )
+            return ""
+        suffix = self._voice_transcript_suffix(item[1])
+        if suffix:
+            # 已经转写过（例如用户之前在微信里点过）：直接复用。
+            logger.info(
+                f"[微信] 语音转文字回退：复用已有转写 [{room_name}]"
+            )
+            return suffix[:500]
+        suffix = self._transcribe_voice_bubble(
+            uia, room_name, expect_seconds, item[2], deadline
+        )
+        return suffix[:500] if suffix else ""
+
+    def _latest_voice_item(self, uia, expect_seconds: int | None):
+        """返回当前会话消息列表里最近一条语音气泡 ``(ctrl, name, rect)``。
+
+        ``expect_seconds`` 给出时优先取时长匹配的气泡（多条语音连续到达时
+        避免读错别人的）；都不匹配时取最底部一条。
+        """
+        lst = uia._message_list()
+        if lst is None:
+            return None
+        try:
+            children = lst.GetChildren()
+        except Exception:
+            return None
+        items = []
+        for ch in children:
+            try:
+                if "Voice" not in (ch.ClassName or ""):
+                    continue
+                item_name = str(ch.Name or "")
+                rect = ch.BoundingRectangle
+                box = (
+                    int(rect.left), int(rect.top),
+                    int(rect.right), int(rect.bottom),
+                )
+            except Exception:
+                continue
+            items.append((ch, item_name, box))
+        if not items:
+            return None
+        matched = [
+            item for item in items
+            if expect_seconds is not None
+            and self._voice_name_seconds(item[1]) == expect_seconds
+        ]
+        pool = matched or items
+        return max(pool, key=lambda item: item[2][3])
+
+    def _ensure_voice_item_visible(
+        self, uia, expect_seconds: int | None, deadline: float
+    ):
+        """必要时滚动消息列表，让目标语音气泡完整落在可视区内。"""
+
+        def _scroll(delta: int) -> None:
+            lst = uia._message_list()
+            if lst is None:
+                return
+            try:
+                bounds = lst.BoundingRectangle
+                uia._set_cursor(
+                    (bounds.left + bounds.right) // 2,
+                    (int(bounds.top) + int(bounds.bottom)) // 2,
+                )
+                time.sleep(0.15)
+                uia._mouse_wheel(delta)
+                time.sleep(self.VOICE_UI_SCROLL_SETTLE)
+            except Exception:
+                pass
+
+        item = self._latest_voice_item(uia, expect_seconds)
+        if item is None:
+            # 语音不在当前虚拟视窗里：先往最新方向找（刚到的语音通常在
+            # 底部，会话可能被人滚到上面），再往历史方向找，均有界。
+            for delta in (-120, 120):
+                for _ in range(3):
+                    if time.monotonic() >= deadline:
+                        return None
+                    _scroll(delta)
+                    item = self._latest_voice_item(uia, expect_seconds)
+                    if item is not None:
+                        break
+                if item is not None:
+                    break
+        for _ in range(6):
+            if item is None:
+                return None
+            lst = uia._message_list()
+            if lst is None:
+                return None
+            bounds = lst.BoundingRectangle
+            top, bottom = int(bounds.top), int(bounds.bottom)
+            rect = item[2]
+            if rect[1] >= top and rect[3] <= bottom:
+                return item
+            if time.monotonic() >= deadline:
+                break
+            # 气泡被裁在可视区上方：往历史方向滚把它带进来；
+            # 裁在下方：往最新方向滚。
+            _scroll(120 if rect[1] < top else -120)
+            item = self._latest_voice_item(uia, expect_seconds)
+        if item is None:
+            return None
+        lst = uia._message_list()
+        if lst is None:
+            return item
+        bounds = lst.BoundingRectangle
+        rect = item[2]
+        # 没完全可见但仍有部分在可视区内时也可右键（点击点会夹进可视区）。
+        if rect[3] <= int(bounds.top) or rect[1] >= int(bounds.bottom):
+            return None
+        return item
+
+    def _right_click_voice_bubble(self, uia, rect, view=None) -> bool:
+        """右键语音气泡：取行内墨迹水平重心，避开空白区与控件。
+
+        ``view`` 为消息列表可视区；气泡被裁剪时点击点夹进可视区。
+        重心计算复用 ``_row_ink_centroid_x``（纯 Pillow，不引 numpy）。
+        """
+        if view is not None:
+            rect = (
+                max(rect[0], view[0]), max(rect[1], view[1]),
+                min(rect[2], view[2]), min(rect[3], view[3]),
+            )
+            if rect[2] - rect[0] <= 4 or rect[3] - rect[1] <= 4:
+                return False
+        try:
+
+            class _Box:
+                left, top, right, bottom = rect
+
+            cx = self._row_ink_centroid_x(_Box)
+            if cx is None:
+                cx = (rect[0] + rect[2]) // 2
+            cy = (rect[1] + rect[3]) // 2
+            uia._set_cursor(cx, cy)
+            time.sleep(0.25)
+            uia._right_click()
+            time.sleep(0.8)
+            return True
+        except Exception as exc:
+            logger.debug(
+                f"[微信] 语音转文字回退：右键语音气泡失败: {exc}"
+            )
+            return False
+
+    @staticmethod
+    def _wait_menu_item(uia, name_sub: str, timeout: float):
+        """轮询等待右键菜单项在 UIA 树里物化。"""
+        deadline = time.monotonic() + timeout
+        while time.monotonic() < deadline:
+            item = uia._uia_find_menu_item(name_sub)
+            if item is not None:
+                return item
+            time.sleep(0.3)
+        return None
+
+    @staticmethod
+    def _ocr_find_text(needle: str):
+        """全屏 OCR 找文字，返回中心点或 None（菜单未物化到 UIA 时的兜底）。"""
+        try:
+            from PIL import ImageGrab
+
+            from wechatauto.guia import ScreenOCR
+
+            for text, x, y, w, h in ScreenOCR.recognize(ImageGrab.grab()):
+                if needle in str(text or "").replace(" ", ""):
+                    return (x + w // 2, y + h // 2)
+        except Exception:
+            pass
+        return None
+
+    def _transcribe_voice_bubble(
+        self,
+        uia,
+        room_name: str,
+        expect_seconds: int | None,
+        rect,
+        deadline: float,
+    ) -> str:
+        """右键 → 「语音转文字」→ 等转写回写气泡 Name；超时降级 OCR。"""
+        view = None
+        lst = uia._message_list()
+        if lst is not None:
+            try:
+                bounds = lst.BoundingRectangle
+                view = (
+                    int(bounds.left), int(bounds.top),
+                    int(bounds.right), int(bounds.bottom),
+                )
+            except Exception:
+                view = None
+        if not self._right_click_voice_bubble(uia, rect, view):
+            logger.warning(
+                f"[微信] 语音转文字回退：右键语音气泡失败 [{room_name}]"
+            )
+            return ""
+        menu = None
+        for attempt in range(2):
+            menu = self._wait_menu_item(uia, "语音转文字", 2.5)
+            if menu is not None or attempt == 1:
+                break
+            self._right_click_voice_bubble(uia, rect, view)
+        if menu is None:
+            pos = self._ocr_find_text("语音转文字")
+            if pos is None:
+                logger.warning(
+                    f"[微信] 语音转文字回退：未找到「转文字」菜单项 [{room_name}]"
+                )
+                return ""
+            uia._set_cursor(pos[0], pos[1])
+            time.sleep(0.2)
+            uia._left_click()
+            time.sleep(0.4)
+        elif not uia._uia_click_menu_item(menu):
+            logger.warning(
+                f"[微信] 语音转文字回退：点击「转文字」失败 [{room_name}]"
+            )
+            return ""
+        # 等微信转写完成、结果回写气泡 UIA Name。
+        poll_deadline = min(
+            deadline, time.monotonic() + self.VOICE_UI_RESULT_TIMEOUT
+        )
+        while time.monotonic() < poll_deadline:
+            time.sleep(self.VOICE_UI_POLL_INTERVAL)
+            item = self._latest_voice_item(uia, expect_seconds)
+            if item is None:
+                break
+            suffix = self._voice_transcript_suffix(item[1])
+            if suffix:
+                logger.info(
+                    f"[微信] 语音转文字回退成功 [{room_name}]: {suffix[:40]}"
+                )
+                return suffix
+        # UIA 拿不到文本：只读气泡区域（向下扩一点盖住转写区），避全屏噪声。
+        item = self._latest_voice_item(uia, expect_seconds)
+        box = item[2] if item is not None else rect
+        text = self._ocr_voice_transcript(box)
+        if text:
+            logger.info(
+                f"[微信] 语音转文字回退（OCR）成功 [{room_name}]: {text[:40]}"
+            )
+        else:
+            logger.warning(
+                f"[微信] 语音转文字回退：转写结果读取失败 [{room_name}]"
+            )
+        return text
+
+    def _ocr_voice_transcript(self, rect) -> str:
+        """只 OCR 语音气泡区域（向下扩一点盖住转写区），避免全窗噪声。"""
+        try:
+            from PIL import ImageGrab
+
+            from wechatauto.guia import ScreenOCR
+
+            lines = ScreenOCR.recognize(
+                ImageGrab.grab(bbox=(rect[0], rect[1], rect[2], rect[3] + 80))
+            )
+        except Exception as exc:
+            logger.debug(f"[微信] 语音转文字回退：OCR 读取失败: {exc}")
+            return ""
+        keep = []
+        for text, _x, _y, _w, _h in lines:
+            line = str(text or "").strip()
+            if not line or line == "未播放" or self._VOICE_NAME_RE.match(line):
+                continue
+            keep.append(line)
+        return "\n".join(keep)[:500]
 
     def _extract_image_file(self, msg, chat_id: str) -> str:
         """Extract a wechatauto image message from the local media database.
