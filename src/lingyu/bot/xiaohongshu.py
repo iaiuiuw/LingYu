@@ -58,6 +58,8 @@ from collections import OrderedDict
 from dataclasses import dataclass, field
 from typing import Any, Callable
 
+from . import net
+
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -436,7 +438,7 @@ def fetch_note(
     reason = ""
     try:
         request = urllib.request.Request(url, headers=headers)
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with net.urlopen(request, timeout) as response:
             final = response.geturl()
             html = response.read().decode("utf-8", "replace")
     except urllib.error.HTTPError as exc:
@@ -724,7 +726,7 @@ def download_video(
         url, headers={"User-Agent": _UA, "Referer": "https://www.xiaohongshu.com/"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with net.urlopen(request, timeout) as response:
             written = 0
             with target.open("wb") as handle:
                 while True:

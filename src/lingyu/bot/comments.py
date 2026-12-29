@@ -34,7 +34,7 @@ from typing import Callable
 
 from PIL import Image, ImageDraw, ImageOps
 
-from . import douyin, tiktok
+from . import douyin, net, tiktok
 from .tweet import (
     CARD_WIDTH,
     _MUTED_COLOR,
@@ -290,7 +290,7 @@ def _load_avatar(url: str) -> Image.Image | None:
     image: Image.Image | None = None
     try:
         request = urllib.request.Request(url, headers=_AVATAR_HEADERS)
-        with urllib.request.urlopen(request, timeout=_AVATAR_TIMEOUT) as response:
+        with net.urlopen(request, _AVATAR_TIMEOUT) as response:
             data = response.read(_AVATAR_MAX_BYTES)
         with Image.open(io.BytesIO(data)) as raw:
             image = ImageOps.fit(

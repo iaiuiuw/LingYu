@@ -4066,6 +4066,163 @@ class TweetTests(EngineTestCase):
         self.assertEqual(info.video_poster, "")
         self.assertEqual(info.photos, [])
 
+    def test_parse_fx_tweet_maps_author_photos_and_stats(self):
+        from lingyu.bot import tweet as tweet_mod
+
+        payload = {
+            "code": 200,
+            "status": {
+                "id": "123",
+                "text": "你好 world",
+                "created_at": "Tue Dec 22 07:27:00 +0000 2026",
+                "likes": 118,
+                "replies": 36,
+                "author": {
+                    "name": "Quincy",
+                    "screen_name": "XDniwei",
+                    "avatar_url": "https://img/a.jpg",
+                    "verification": {"verified": True, "type": "individual"},
+                },
+                "media": {
+                    "all": [
+                        {"type": "photo", "url": "https://pbs.twimg.com/media/1.jpg?name=orig"},
+                        {"type": "photo", "url": "https://pbs.twimg.com/media/2.jpg?name=orig"},
+                    ]
+                },
+            },
+        }
+        info = tweet_mod.parse_fx_tweet(payload, "https://x.com/XDniwei/status/123")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.id, "123")
+        self.assertEqual(info.text, "你好 world")
+        self.assertEqual(info.author_name, "Quincy")
+        self.assertEqual(info.author_handle, "XDniwei")
+        self.assertEqual(info.avatar_url, "https://img/a.jpg")
+        self.assertEqual(info.verified, "blue")
+        self.assertRegex(info.created_at, r"^\d{4}-\d{2}-\d{2} \d{2}:\d{2}$")
+        self.assertEqual(
+            info.photos,
+            [
+                "https://pbs.twimg.com/media/1.jpg?name=orig",
+                "https://pbs.twimg.com/media/2.jpg?name=orig",
+            ],
+        )
+        self.assertFalse(info.has_video)
+        self.assertEqual(info.likes, 118)
+        self.assertEqual(info.replies, 36)
+
+    def test_parse_fx_tweet_accepts_legacy_tweet_wrapper(self):
+        from lingyu.bot import tweet as tweet_mod
+
+        payload = {
+            "code": 200,
+            "tweet": {
+                "id": "5",
+                "text": "legacy",
+                "author": {"screen_name": "a"},
+            },
+        }
+        info = tweet_mod.parse_fx_tweet(payload, "https://x.com/a/status/5")
+        self.assertIsNotNone(info)
+        self.assertEqual(info.text, "legacy")
+        self.assertIsNone(tweet_mod.parse_fx_tweet({"code": 404}, "https://x.com/a/status/5"))
+
+    def test_parse_fx_tweet_picks_h264_mp4_video(self):
+        from lingyu.bot import tweet as tweet_mod
+
+        payload = {
+            "status": {
+                "id": "9",
+                "text": "带视频",
+                "author": {"screen_name": "a"},
+                "media": {
+                    "all": [
+                        {
+                            "type": "video",
+                            "url": "https://video.twimg.com/fallback.mp4",
+                            "thumbnail_url": "https://pbs.twimg.com/thumb.jpg",
+                            "formats": [
+                                {
+                                    "container": "mp4",
+                                    "codec": "hevc",
+                                    "bitrate": 9999999,
+                                    "url": "https://v/hevc.mp4",
+                                },
+                                {
+                                    "container": "mp4",
+                                    "codec": "h264",
+                                    "bitrate": 2176000,
+                                    "url": "https://v/h264-high.mp4",
+                                },
+                                {
+                                    "container": "mp4",
+                                    "codec": "h264",
+                                    "bitrate": 832000,
+                                    "url": "https://v/h264-low.mp4",
+                                },
+                                {
+                                    "container": "m3u8",
+                                    "codec": "h264",
+                                    "bitrate": 0,
+                                    "url": "https://v/playlist.m3u8",
+                                },
+                            ],
+                        }
+                    ]
+                },
+            }
+        }
+        info = tweet_mod.parse_fx_tweet(payload, "https://x.com/a/status/9")
+        self.assertTrue(info.has_video)
+        self.assertEqual(info.video_url, "https://v/h264-high.mp4")
+        self.assertEqual(info.video_poster, "https://pbs.twimg.com/thumb.jpg")
+        self.assertEqual(info.photos, ["https://pbs.twimg.com/thumb.jpg"])
+
+    def test_fetch_tweet_falls_back_to_fx_when_syndication_forbidden(self):
+        from lingyu.bot import tweet as tweet_mod
+
+        fx_payload = {
+            "code": 200,
+            "status": {
+                "id": "2135275897997451684",
+                "text": "正文",
+                "author": {"name": "Quincy", "screen_name": "XDniwei"},
+            },
+        }
+        calls = []
+
+        def fake_get(url, timeout):
+            calls.append(url)
+            if "syndication" in url:
+                raise tweet_mod.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+            return json.dumps(fx_payload).encode("utf-8")
+
+        with mock.patch.object(tweet_mod, "_get", fake_get):
+            info = tweet_mod.fetch_tweet(
+                "https://x.com/XDniwei/status/2135275897997451684?s=19"
+            )
+        self.assertIsNotNone(info)
+        self.assertEqual(info.text, "正文")
+        self.assertEqual(len(calls), 2)
+        self.assertIn(
+            "https://api.fxtwitter.com/2/status/2135275897997451684", calls[1]
+        )
+
+    def test_fetch_tweet_logs_once_when_both_sources_fail(self):
+        from lingyu.bot import tweet as tweet_mod
+
+        def fake_get(url, timeout):
+            raise tweet_mod.urllib.error.HTTPError(url, 403, "Forbidden", {}, None)
+
+        logs = []
+        with mock.patch.object(tweet_mod, "_get", fake_get):
+            info = tweet_mod.fetch_tweet(
+                "https://x.com/a/status/1", logger=lambda level, message: logs.append(message)
+            )
+        self.assertIsNone(info)
+        self.assertEqual(len(logs), 1)
+        self.assertIn("HTTP 403", logs[0])
+
     def test_download_video_streams_to_file(self):
         from lingyu.bot import tweet as tweet_mod
 

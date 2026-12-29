@@ -9,6 +9,11 @@ X 的 **syndication** 接口（公开、无需登录、无需 API Key）::
 ``token`` 由推文 ID 算出（算法同 react-tweet，见 ``_token``）。实测该接口对
 token 只要求**非空**（给错值也返回数据），但仍按正确算法生成，避免哪天收紧。
 
+该接口会对匿名请求整体返回 403（任何推文都一样），此时自动回退到公开镜像
+**fxtwitter** 接口（同样无需登录）::
+
+    https://api.fxtwitter.com/2/status/<推文ID>
+
 渲染
 ----
 完全用 PIL 本地绘制（**不依赖浏览器**，离线可用），产出接近 X 推文卡片的图：
@@ -45,12 +50,14 @@ import urllib.error
 import urllib.request
 from dataclasses import dataclass, field
 from datetime import datetime, timezone
+from email.utils import parsedate_to_datetime
 from functools import lru_cache
 from pathlib import Path
 from typing import Callable
 
 from PIL import Image, ImageDraw, ImageFont
 
+from . import net
 from .card import CardData
 
 # --------------------------------------------------------------------------- #
@@ -65,6 +72,7 @@ _TWEET_RE = re.compile(
 )
 
 _API = "https://cdn.syndication.twimg.com/tweet-result"
+_FX_API = "https://api.fxtwitter.com/2/status"
 _UA = (
     "Mozilla/5.0 (Windows NT 10.0; Win64; x64) AppleWebKit/537.36 "
     "(KHTML, like Gecko) Chrome/124.0 Safari/537.36"
@@ -186,7 +194,7 @@ def _get(url: str, timeout: float) -> bytes:
         url,
         headers={"User-Agent": _UA, "Accept-Language": "zh-CN,zh;q=0.9,en;q=0.8"},
     )
-    with urllib.request.urlopen(request, timeout=timeout) as resp:
+    with net.urlopen(request, timeout) as resp:
         return resp.read()
 
 
@@ -274,29 +282,172 @@ def parse_tweet(data: dict, url: str) -> Tweet | None:
     )
 
 
+def _best_fx_video_url(video: dict) -> str:
+    """从 fxtwitter 的 ``media.videos`` 条目里挑最合适的 mp4 直链。
+
+    优先 H.264 的 mp4（微信/QQ 兼容性最好），其次任意 mp4，最后退回 ``url``。
+    """
+    formats = [item for item in (video.get("formats") or []) if isinstance(item, dict)]
+    mp4s = [
+        item
+        for item in formats
+        if str(item.get("container") or "").lower() == "mp4" and item.get("url")
+    ]
+    h264 = [item for item in mp4s if str(item.get("codec") or "").lower() == "h264"]
+    for pool in (h264, mp4s):
+        if pool:
+            best = max(pool, key=lambda item: int(item.get("bitrate") or 0))
+            return str(best.get("url") or "")
+    url = str(video.get("url") or "")
+    return url if ".mp4" in url.lower() else ""
+
+
+def _fx_verified(author: dict) -> str:
+    """fxtwitter 的认证字段 → 卡片认识的认证类型。"""
+    verification = author.get("verification")
+    if isinstance(verification, dict):
+        if not verification.get("verified"):
+            return ""
+        kind = str(verification.get("type") or "").lower()
+        return kind if kind in ("business", "government") else "blue"
+    return "blue" if author.get("verified") or author.get("is_blue_verified") else ""
+
+
+def _fmt_fx_time(raw: str, timestamp: object = None) -> str:
+    """fxtwitter 的 ``created_at``（RFC 822 风格）→ ``YYYY-MM-DD HH:MM``（本地时区）。"""
+    text = str(raw or "").strip()
+    if text:
+        try:
+            stamp = parsedate_to_datetime(text)
+            if stamp is not None:
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                return stamp.astimezone().strftime("%Y-%m-%d %H:%M")
+        except (TypeError, ValueError, IndexError):
+            pass
+    try:
+        return (
+            datetime.fromtimestamp(float(timestamp), timezone.utc)
+            .astimezone()
+            .strftime("%Y-%m-%d %H:%M")
+        )
+    except (TypeError, ValueError, OverflowError, OSError):
+        return ""
+
+
+def parse_fx_tweet(payload: dict, url: str) -> Tweet | None:
+    """把 fxtwitter（``api.fxtwitter.com``）的 JSON 转成 :class:`Tweet`。
+
+    兼容 v2（``{"code":200,"status":{...}}``）与旧版（``{"tweet":{...}}``）两种外壳。
+    """
+    if not isinstance(payload, dict):
+        return None
+    data = payload.get("status") or payload.get("tweet") or payload
+    if not isinstance(data, dict):
+        return None
+    tid = str(data.get("id") or data.get("id_str") or "")
+    if not tid:
+        return None
+    author = data.get("author") or {}
+    media = data.get("media") or {}
+    photos: list[str] = []
+    has_video = False
+    video_url = ""
+    poster = ""
+    for item in media.get("all") or media.get("photos") or []:
+        if not isinstance(item, dict):
+            continue
+        kind = str(item.get("type") or "").lower()
+        if kind == "gif" and (item.get("formats") or item.get("thumbnail_url")):
+            kind = "video"
+        if kind in ("video", "gif"):
+            has_video = True
+            if not poster:
+                poster = str(item.get("thumbnail_url") or "")
+            if not video_url:
+                video_url = _best_fx_video_url(item)
+        elif kind == "photo":
+            photo = str(item.get("url") or "")
+            if photo:
+                photos.append(photo)
+    if poster and poster not in photos:
+        photos.append(poster)
+    return Tweet(
+        id=tid,
+        url=url,
+        text=str(data.get("text") or ""),
+        author_name=str(author.get("name") or ""),
+        author_handle=str(author.get("screen_name") or ""),
+        avatar_url=str(author.get("avatar_url") or ""),
+        verified=_fx_verified(author),
+        created_at=_fmt_fx_time(
+            str(data.get("created_at") or ""), data.get("created_timestamp")
+        ),
+        photos=photos,
+        has_video=has_video,
+        video_url=video_url if has_video else "",
+        video_poster=poster if has_video else "",
+        likes=int(data.get("likes") or 0),
+        replies=int(data.get("replies") or 0),
+    )
+
+
+def _fetch_syndication(tid: str, url: str, timeout: float) -> tuple[Tweet | None, str]:
+    """主数据源：syndication 接口。返回 ``(推文, 错误说明)``。"""
+    api = f"{_API}?id={tid}&token={_token(tid)}&lang=en"
+    try:
+        payload = json.loads(_get(api, timeout))
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except Exception as exc:  # 网络/解析异常统一兜住
+        return None, str(exc)
+    tweet = parse_tweet(payload, url)
+    if tweet is None:
+        return None, "推文不存在或已删除"
+    return tweet, ""
+
+
+def _fetch_fx(tid: str, url: str, timeout: float) -> tuple[Tweet | None, str]:
+    """兜底数据源：fxtwitter 镜像接口。返回 ``(推文, 错误说明)``。"""
+    api = f"{_FX_API}/{tid}"
+    try:
+        payload = json.loads(_get(api, timeout))
+    except urllib.error.HTTPError as exc:
+        return None, f"HTTP {exc.code}"
+    except Exception as exc:
+        return None, str(exc)
+    tweet = parse_fx_tweet(payload, url)
+    if tweet is None:
+        return None, "推文不存在或已删除"
+    return tweet, ""
+
+
 def fetch_tweet(
     url: str,
     timeout: float = 20.0,
     logger: Callable[[str, str], None] | None = None,
 ) -> Tweet | None:
-    """抓取推文；失败返回 ``None``。"""
+    """抓取推文；失败返回 ``None``。
+
+    先走 syndication 接口；它对匿名请求整体返回 403 时自动回退到 fxtwitter。
+    两个来源都失败才记一条告警日志。
+    """
     log = logger or (lambda level, message: None)
     tid = tweet_id(url)
     if not tid:
         return None
-    api = f"{_API}?id={tid}&token={_token(tid)}&lang=en"
-    try:
-        payload = json.loads(_get(api, timeout))
-    except urllib.error.HTTPError as exc:
-        log("warning", f"推文抓取失败（HTTP {exc.code}）：{url}")
-        return None
-    except Exception as exc:  # 网络/解析异常统一兜住
-        log("warning", f"推文抓取失败：{exc}")
-        return None
-    tweet = parse_tweet(payload, url)
-    if tweet is None:
+    tweet, primary_error = _fetch_syndication(tid, url, timeout)
+    if tweet is not None:
+        return tweet
+    tweet, fallback_error = _fetch_fx(tid, url, timeout)
+    if tweet is not None:
+        return tweet
+    detail = primary_error or fallback_error or "未知原因"
+    if detail == "推文不存在或已删除":
         log("warning", f"推文不存在或已删除：{url}")
-    return tweet
+    else:
+        log("warning", f"推文抓取失败（{detail}）：{url}")
+    return None
 
 
 _CACHE: dict[str, Tweet] = {}
@@ -349,7 +500,7 @@ def download_video(
         url, headers={"User-Agent": _UA, "Referer": "https://x.com/"}
     )
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as resp:
+        with net.urlopen(request, timeout) as resp:
             declared = resp.headers.get("Content-Length")
             if limit and declared and int(declared) > limit:
                 log("warning", f"推文视频超过体积上限（{declared} 字节），已跳过")

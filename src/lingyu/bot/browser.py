@@ -27,10 +27,10 @@ import sys
 import tempfile
 import threading
 import time
-import urllib.error
-import urllib.request
 from pathlib import Path
 from typing import Any, Callable
+
+from . import net
 
 _LOGGER = Callable[[str, str], None]
 
@@ -378,7 +378,7 @@ class BrowserSession:
 
     def _debugger_url(self, kind: str) -> str:
         url = f"http://127.0.0.1:{self._port}/json/{kind}"
-        with urllib.request.urlopen(url, timeout=2) as response:
+        with net.urlopen(url, 2) as response:
             return response.read().decode("utf-8", "replace")
 
     def _connect_page(self) -> _WebSocket:

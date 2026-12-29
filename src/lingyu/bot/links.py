@@ -34,7 +34,7 @@ from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable
 
-from . import douyin, tweet, xiaohongshu
+from . import douyin, net, tweet, xiaohongshu
 
 # --------------------------------------------------------------------------- #
 # URL 检测
@@ -795,7 +795,7 @@ class LinkResolver:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+            with net.urlopen(request, self.timeout) as resp:
                 final = resp.geturl()
                 if is_xhs:
                     # 登录墙/风控页把原地址藏在 redirectPath 里，先解出来
@@ -970,7 +970,7 @@ class LinkResolver:
             },
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+            with net.urlopen(request, self.timeout) as resp:
                 content_type = resp.headers.get_content_type()
                 charset = resp.headers.get_content_charset()
                 raw = resp.read(_MAX_HTML_BYTES)

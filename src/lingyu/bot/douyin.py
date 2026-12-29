@@ -50,6 +50,8 @@ from dataclasses import dataclass, field
 from pathlib import Path
 from typing import TYPE_CHECKING, Any, Callable
 
+from . import net
+
 if TYPE_CHECKING:  # 只用于类型标注，避免与 comments.py 循环导入
     from .comments import Comment
 
@@ -667,7 +669,7 @@ def fetch_video(
 
     request = urllib.request.Request(url, headers=headers)
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with net.urlopen(request, timeout) as response:
             payload = json.loads(response.read().decode("utf-8", "replace"))
     except urllib.error.HTTPError as exc:
         body = ""
@@ -1250,7 +1252,7 @@ def download_video(
     written = 0
     too_big = False
     try:
-        with urllib.request.urlopen(request, timeout=timeout) as response:
+        with net.urlopen(request, timeout) as response:
             with open(target, "wb") as handle:
                 while True:
                     chunk = response.read(256 * 1024)

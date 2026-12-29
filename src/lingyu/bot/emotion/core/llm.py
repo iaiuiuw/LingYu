@@ -20,6 +20,7 @@ import urllib.request
 from pathlib import Path
 from typing import Any
 
+from ... import net
 from .util import sha
 
 #: 从模型输出里挖出 JSON 对象（容忍 ```json 围栏、前后解释性文字）。
@@ -149,7 +150,7 @@ class LLMClient:
             method="POST",
         )
         try:
-            with urllib.request.urlopen(request, timeout=self.timeout) as resp:
+            with net.urlopen(request, self.timeout) as resp:
                 raw = json.loads(resp.read().decode("utf-8"))
             self.calls += 1
         except urllib.error.HTTPError as exc:
