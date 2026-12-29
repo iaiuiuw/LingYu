@@ -29,6 +29,7 @@ import webview
 
 from .adapters import QQBotAdapter, WeChatAdapter, create_adapter
 from .bot import BotConfig, BotEngine, default_config_path
+from .bot.agent import CodexAgentClient
 from .bridge import GuiBridge
 from .bot.llm import LLMClient, LLMError
 from .config import AdapterConfig
@@ -819,6 +820,44 @@ class DesktopApi:
 
     def test_connection(self, data: dict) -> dict:
         return self._call(self._test_connection_async(data), timeout=90.0)
+
+    async def _list_agent_models_async(self) -> dict:
+        """从当前 Codex App Server 读取 CCSwitch 聚合后的模型目录。"""
+        workspace = Path(self.config.agent_workspace).expanduser()
+        if not workspace.is_dir():
+            return {
+                "ok": False,
+                "models": [],
+                "error": {"message": "Agent 工作区不存在，无法读取模型目录。"},
+            }
+        try:
+            client = CodexAgentClient(self.config)
+            conn = client._connection(workspace)
+            response = await conn.request(
+                "model/list", {"includeHidden": False, "limit": 200}
+            )
+            models = []
+            for item in response.get("data") or []:
+                if not isinstance(item, dict):
+                    continue
+                # turn/start.model 接受目录里的模型名；目录的 id 可能是内部
+                # 标识，只有没有 model 字段时才退回 id。
+                model_id = str(item.get("model") or item.get("id") or "").strip()
+                if not model_id:
+                    continue
+                models.append(
+                    {
+                        "id": model_id,
+                        "label": str(item.get("displayName") or model_id),
+                        "description": str(item.get("description") or ""),
+                    }
+                )
+            return {"ok": True, "models": models}
+        except Exception as exc:  # noqa: BLE001 - 界面显示可读错误
+            return {"ok": False, "models": [], "error": {"message": str(exc)}}
+
+    def list_agent_models(self) -> dict:
+        return self._call(self._list_agent_models_async(), timeout=30.0)
 
     # ------------------------------------------------------------------ 情绪
 

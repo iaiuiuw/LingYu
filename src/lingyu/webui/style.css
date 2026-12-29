@@ -163,6 +163,7 @@ body {
 textarea { resize: vertical; line-height: 1.6; }
 
 .actions { display: flex; gap: 12px; margin-top: 4px; }
+#btn-agent-models { margin-top: 8px; }
 
 .persona-editor { font-family: "Cascadia Code", Consolas, "Microsoft YaHei UI", monospace; font-size: 13px; line-height: 1.7; }
 

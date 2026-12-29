@@ -62,6 +62,9 @@ function bindDraftToControls() {
       if (key === "agent_provider") {
         syncAgentFields();
       }
+      if (key === "agent_local_failover_enabled") {
+        syncLocalFailoverFields();
+      }
       if (key === "enabled") {
         // 聊天总开关本身就是「应用」动作：不需要再点「保存设置」。
         saveAll()
@@ -99,6 +102,7 @@ function bindDraftToControls() {
 
   syncPlatformFields();
   syncAgentFields();
+  syncLocalFailoverFields();
 
   // 作用范围 segmented
   const scope = draft.all_groups ? "all" : "custom";
@@ -186,6 +190,34 @@ function syncAgentFields() {
   });
 }
 
+function syncLocalFailoverFields() {
+  const enabled = !!draft?.agent_local_failover_enabled;
+  $$('[data-local-failover]').forEach((el) => {
+    el.style.display = enabled ? "" : "none";
+  });
+}
+
+async function loadAgentModels(showToast = false) {
+  const list = document.getElementById("agent-model-options");
+  if (!list || !window.pywebview?.api?.list_agent_models) return;
+  const result = await window.pywebview.api.list_agent_models();
+  if (!result.ok) {
+    if (showToast) toast("读取模型目录失败：" + (result.error?.message || "未知错误"), "err");
+    return;
+  }
+  list.innerHTML = "";
+  (result.models || []).forEach((model) => {
+    const option = document.createElement("option");
+    option.value = model.id;
+    option.label = model.label && model.label !== model.id
+      ? `${model.label} · ${model.id}` : model.id;
+    list.appendChild(option);
+  });
+  if (showToast) toast(`已读取 ${result.models?.length || 0} 个可用模型`);
+}
+
+$("#btn-agent-models").addEventListener("click", () => loadAgentModels(true));
+
 // ---------------- 保存 ----------------
 async function saveAll() {
   collectDraft();
@@ -195,6 +227,7 @@ async function saveAll() {
   draft = state.config;
   lastSavedConfig = { ...state.config };
   bindDraftToControls();
+  loadAgentModels();
   renderStatus(state);
   const conn = state.connect;
   const failed = ((conn && conn.adapters) || []).filter((a) => !a.ok);
@@ -671,6 +704,7 @@ async function init() {
   draft = state.config;
   lastSavedConfig = { ...state.config };
   bindDraftToControls();
+  loadAgentModels();
   renderStatus(state);
   loadEmotion();
   loadPersona();

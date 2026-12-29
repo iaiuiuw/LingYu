@@ -297,7 +297,8 @@ class _AppServerConnection:
         return self._thread_locks.setdefault(thread_id, asyncio.Lock())
 
     async def run(
-        self, thread_id: str, prompt: str, image_path: str = "", *, fresh: bool = False
+        self, thread_id: str, prompt: str, image_path: str = "", *,
+        fresh: bool = False, model: str = ""
     ) -> str:
         await self.start()
         async with self._thread_lock(thread_id):
@@ -308,7 +309,7 @@ class _AppServerConnection:
                     "input": self._input(prompt, image_path),
                 })
             elif fresh:
-                state = await self._start_turn(thread_id, prompt, image_path)
+                state = await self._start_turn(thread_id, prompt, image_path, model=model)
             else:
                 response = await self.request("thread/resume", {
                     "threadId": thread_id, "cwd": str(self.workspace),
@@ -325,7 +326,7 @@ class _AppServerConnection:
                     })
                 else:
                     try:
-                        state = await self._start_turn(thread_id, prompt, image_path)
+                        state = await self._start_turn(thread_id, prompt, image_path, model=model)
                     except Exception as exc:
                         if "active writer" not in str(exc).lower():
                             raise
@@ -357,16 +358,23 @@ class _AppServerConnection:
             raise RuntimeError("Codex completed the turn without an agent message")
         return state["text"].strip()
 
-    async def new_thread(self, prompt: str, image_path: str = "") -> tuple[str, str]:
+    async def new_thread(
+        self, prompt: str, image_path: str = "", *, model: str = ""
+    ) -> tuple[str, str]:
         for attempt in range(2):
-            response = await self.request("thread/start", {
+            params = {
                 "cwd": str(self.workspace), "sandbox": self.sandbox,
-            })
+            }
+            if model:
+                params["model"] = model
+            response = await self.request("thread/start", params)
             thread_id = str((response.get("thread") or {}).get("id", ""))
             if not thread_id:
                 raise RuntimeError("thread/start returned no thread id")
             try:
-                return thread_id, await self.run(thread_id, prompt, image_path, fresh=True)
+                return thread_id, await self.run(
+                    thread_id, prompt, image_path, fresh=True, model=model
+                )
             except Exception:
                 state = self._turns.get(thread_id)
                 if attempt or not state or state.get("status") not in {"failed", "interrupted", "cancelled"}:
@@ -374,11 +382,16 @@ class _AppServerConnection:
                 self.debug(f"new thread turn failed; retrying once in a fresh thread: {state.get('error', '')}")
         raise RuntimeError("could not start a healthy thread")
 
-    async def _start_turn(self, thread_id: str, prompt: str, image_path: str) -> dict[str, Any]:
-        response = await self.request("turn/start", {
+    async def _start_turn(
+        self, thread_id: str, prompt: str, image_path: str, *, model: str = ""
+    ) -> dict[str, Any]:
+        params = {
             "threadId": thread_id, "cwd": str(self.workspace),
             "input": self._input(prompt, image_path),
-        })
+        }
+        if model:
+            params["model"] = model
+        response = await self.request("turn/start", params)
         turn = response.get("turn") or {}
         state = {"turn_id": turn.get("id", ""), "status": turn.get("status", "inProgress"), "done": asyncio.Event(), "text": self._turn_text(turn), "error": ""}
         self._turns[thread_id] = state
@@ -554,16 +567,17 @@ class CodexAgentClient:
         if not workspace.is_dir():
             raise LLMError("agent_workspace_missing", f"Agent 工作区不存在：{workspace}")
         prompt, image_path = self._prompt(self._config, kwargs, messages)
+        model = str(kwargs.get("agent_model") or "").strip()
         thread_id = self._load_session_id()
         conn = self._connection(workspace)
         try:
             if not thread_id:
                 await conn.start()
-                thread_id, reply = await conn.new_thread(prompt, image_path)
+                thread_id, reply = await conn.new_thread(prompt, image_path, model=model)
                 self._save_session_id(thread_id)
                 return reply
             try:
-                return await conn.run(thread_id, prompt, image_path)
+                return await conn.run(thread_id, prompt, image_path, model=model)
             except Exception as resume_error:
                 message = str(resume_error).lower()
                 if not any(token in message for token in ("not found", "does not exist", "invalid thread", "no such thread", "unknown thread", "no rollout found")):
@@ -574,13 +588,13 @@ class CodexAgentClient:
                         # recover; future messages reuse that newly saved thread.
                         self._clear_session_id()
                         self._debug(f"turn failed; opening replacement thread: {resume_error}")
-                        new_id, reply = await conn.new_thread(prompt, image_path)
+                        new_id, reply = await conn.new_thread(prompt, image_path, model=model)
                         self._save_session_id(new_id)
                         return reply
                     raise
                 self._debug(f"saved thread is unavailable; opening new thread: {resume_error}")
                 self._clear_session_id()
-                thread_id, reply = await conn.new_thread(prompt, image_path)
+                thread_id, reply = await conn.new_thread(prompt, image_path, model=model)
                 self._save_session_id(thread_id)
                 return reply
         except Exception as exc:

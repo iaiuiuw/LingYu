@@ -32,6 +32,8 @@ from dataclasses import asdict, dataclass
 from pathlib import Path
 from typing import Any, Callable
 
+import httpx
+
 from ..schemas import MessageRecord
 from .config import BotConfig
 from . import recall as recall_mod
@@ -214,6 +216,10 @@ class BotEngine:
         self._active_agent_tasks: set[asyncio.Task] = set()
         self._active_agent_by_chat: dict[str, asyncio.Task] = {}
         self._active_agent_clients: dict[str, Any] = {}
+        # 本地探针复用连接。Windows 上每轮新建 HTTP 连接的首次握手可能超过
+        # 20ms，复用后本地健康接口通常只需几毫秒。
+        self._local_probe_client: httpx.AsyncClient | None = None
+        self._local_probe_warmed_urls: set[str] = set()
 
         self._date_key = time.strftime("%Y-%m-%d")
         self.reply_count_today = 0
@@ -386,6 +392,10 @@ class BotEngine:
         self._active_agent_clients.clear()
         await close_agent_connections()
         await close_dsh_processes()
+        if self._local_probe_client is not None:
+            await self._local_probe_client.aclose()
+            self._local_probe_client = None
+            self._local_probe_warmed_urls.clear()
         for task in list(self._download_tasks):
             task.cancel()
         self._download_tasks.clear()
@@ -1011,6 +1021,99 @@ class BotEngine:
             return DshAgentClient(self._config, session_key=session_key)
         return CodexAgentClient(self._config, session_key=session_key)
 
+    async def _agent_model_for_turn(self) -> str:
+        """按本地 API 探针选择本轮 Agent 模型。
+
+        探针是唯一的后端假设：在配置的超时内收到 HTTP 响应就认为本地模型在线；
+        如果响应 JSON 含有 ``loaded`` 字段，则必须明确为真。连接失败、超时或
+        其它网络错误则切到线上模型。空模型名表示
+        继续使用 Codex/DSH 自己的默认模型，便于保持旧配置兼容。
+        """
+        if not self._config.agent_local_failover_enabled:
+            return ""
+        url = str(self._config.agent_local_probe_url or "").strip()
+        local_model = str(self._config.agent_local_model or "").strip()
+        online_model = str(self._config.agent_online_model or "").strip()
+        if not url:
+            self._log("warning", "本地模型暂离已启用，但未配置本地 AI 测试 URL，沿用默认模型。")
+            return ""
+        timeout_seconds = max(
+            0.001, float(self._config.agent_local_probe_timeout_ms or 20) / 1000.0
+        )
+        available = False
+        status = "offline"
+        try:
+            timeout = httpx.Timeout(
+                timeout_seconds,
+                connect=timeout_seconds,
+                read=timeout_seconds,
+                write=timeout_seconds,
+                pool=timeout_seconds,
+            )
+            # 首次连接允许建立 TCP 连接，后续探针严格使用配置的超时。
+            # 这样不会把本地服务的首个连接握手误判为模型暂离。
+            if self._local_probe_client is None:
+                self._local_probe_client = httpx.AsyncClient(
+                    timeout=timeout, follow_redirects=False, trust_env=False
+                )
+            if url not in self._local_probe_warmed_urls:
+                warm_timeout = httpx.Timeout(
+                    max(timeout_seconds, 0.25),
+                    connect=max(timeout_seconds, 0.25),
+                    read=max(timeout_seconds, 0.25),
+                    write=max(timeout_seconds, 0.25),
+                    pool=max(timeout_seconds, 0.25),
+                )
+                self._local_probe_client.timeout = warm_timeout
+                response = await self._local_probe_client.get(url)
+                self._local_probe_warmed_urls.add(url)
+                self._local_probe_client.timeout = timeout
+            else:
+                response = await self._local_probe_client.get(url)
+            if not 200 <= response.status_code < 300:
+                status = f"http-{response.status_code}"
+            else:
+                status = str(response.status_code)
+                # 通用约定：若探针返回 JSON 且包含 loaded 字段，按它判断
+                # 模型是否真正就绪；没有该字段的普通健康 URL 仍按 2xx 在线。
+                # 真实推理实例的 /health 返回 loaded=true/false；App Host 的
+                # /api/models 可能始终是 loaded=null，不能作为最终模型状态。
+                try:
+                    payload = response.json()
+                except (ValueError, TypeError):
+                    payload = None
+                if isinstance(payload, dict) and "loaded" in payload:
+                    available = bool(payload.get("loaded"))
+                    status = f"{status};loaded={'yes' if available else 'no'}"
+                else:
+                    available = True
+        except (httpx.HTTPError, OSError, asyncio.TimeoutError) as exc:
+            status = type(exc).__name__
+        if available and local_model:
+            selected = local_model
+        elif online_model:
+            # 本地探针在线但本地模型名未配置时，仍走明确的线上候选，
+            # 不把未知的默认模型误当成本地模型。
+            selected = online_model
+        else:
+            # 没有可明确指定的候选时，交给 Codex/CCSwitch 默认模型。
+            selected = ""
+            self._log(
+                "warning",
+                "Agent 模型路由没有可用候选，沿用默认模型。",
+            )
+        if selected:
+            self._log(
+                "debug",
+                f"Agent 模型路由：{'本地' if available else '线上'} [{status}] -> {selected}",
+            )
+        else:
+            self._log(
+                "debug",
+                f"Agent 模型路由：{'本地' if available else '线上'} [{status}]，沿用默认模型",
+            )
+        return selected
+
     @staticmethod
     def _fallback_message_id(record: MessageRecord, chat_key: str) -> str:
         """Stable local ID when the bridge did not provide a message ID."""
@@ -1027,6 +1130,7 @@ class BotEngine:
         self._active_agent_clients[chat_key] = client
         self.last_trigger_at = time.time()
         try:
+            selected_model = await self._agent_model_for_turn()
             reply = await client.chat(
                 self._agent_messages(chat_key),
                 image_path=record.image_path,
@@ -1040,6 +1144,7 @@ class BotEngine:
                 file_token=record.file_token,
                 file_name=record.file_name,
                 file_size=record.file_size,
+                agent_model=selected_model,
             )
         except LLMError as exc:
             self._log("error", f"Codex 触发失败：{exc.message}")

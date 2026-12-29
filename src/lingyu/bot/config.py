@@ -90,6 +90,14 @@ class BotConfig:
     agent_timeout_seconds: float = 180.0
     agent_session_file: str = ""
     dsh_session_file: str = ""
+    # 开启后才启用本地模型探针与线上代管路由。
+    agent_local_failover_enabled: bool = False
+    # Agent 动态模型路由。只依赖一个本地 HTTP 探针，不绑定具体推理后端。
+    # 探针在 agent_local_probe_timeout_ms 内收到任何 HTTP 响应即视为本地在线。
+    agent_local_probe_url: str = ""
+    agent_local_probe_timeout_ms: int = 20
+    agent_local_model: str = ""
+    agent_online_model: str = ""
     # Codex 子进程的命令执行沙箱；full-access 由用户显式启用。
     agent_sandbox_mode: str = "danger-full-access"
     # 纯触发模式下由 Agent 发送消息的协议：mcp 或 http。
@@ -308,6 +316,13 @@ class BotConfig:
         config.agent_timeout_seconds = max(10.0, float(config.agent_timeout_seconds))
         config.agent_session_file = str(config.agent_session_file or "").strip()
         config.dsh_session_file = str(config.dsh_session_file or "").strip()
+        config.agent_local_failover_enabled = bool(config.agent_local_failover_enabled)
+        config.agent_local_probe_url = str(config.agent_local_probe_url or "").strip()
+        config.agent_local_probe_timeout_ms = max(
+            1, min(1000, int(config.agent_local_probe_timeout_ms or 20))
+        )
+        config.agent_local_model = str(config.agent_local_model or "").strip()
+        config.agent_online_model = str(config.agent_online_model or "").strip()
         config.agent_sandbox_mode = str(
             config.agent_sandbox_mode or "danger-full-access"
         ).strip().lower()

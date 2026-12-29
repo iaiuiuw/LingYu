@@ -552,6 +552,30 @@
             <label>Agent 超时（秒）</label>
             <input type="number" min="10" max="1800" data-key="agent_timeout_seconds"/>
           </div>
+          <div class="card-label">本地模型暂离</div>
+          <label class="switch-row"><span>启用本地模型暂离</span>
+            <input type="checkbox" class="switch" data-key="agent_local_failover_enabled"/></label>
+          <p class="hint">开启后，每次新 turn 先访问本地探针 URL。普通健康 URL 返回 2xx 即视为在线；如果 JSON 含有 <code>loaded</code> 字段，则必须是已加载模型才算在线。Strata 实际推理实例可填写 <code>http://127.0.0.1:18500/health</code>，不需要 API Key；<code>47831/api/models</code> 只是 App Host 目录，不代表当前推理实例。</p>
+          <div class="field" data-local-failover>
+            <label>本地 AI 测试 URL</label>
+            <input type="text" data-key="agent_local_probe_url" placeholder="例如 http://127.0.0.1:18500/health"/>
+          </div>
+          <div class="grid-2" data-local-failover>
+            <div class="field">
+              <label>探针超时（毫秒）</label>
+              <input type="number" min="1" max="1000" data-key="agent_local_probe_timeout_ms"/>
+            </div>
+            <div class="field">
+              <label>本地模型名称</label>
+              <input type="text" list="agent-model-options" data-key="agent_local_model" placeholder="从模型目录选择或手输"/>
+            </div>
+          </div>
+          <div class="field" data-local-failover>
+            <label>线上代管模型名称</label>
+            <input type="text" list="agent-model-options" data-key="agent_online_model" placeholder="从模型目录选择或手输"/>
+            <datalist id="agent-model-options"></datalist>
+            <button type="button" class="btn ghost xs" id="btn-agent-models">读取可用模型</button>
+          </div>
           <p class="hint">启用后，每个微信会话会复用自己的 Agent 会话。请只填写你愿意让 Agent 访问的工作区。</p>
           <p class="hint">Codex 与 DSH 的会话映射分开保存。工作区或会话映射路径更改后建议重启；已有会话可能仍使用原工作区。</p>
         </div>

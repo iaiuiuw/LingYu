@@ -2162,11 +2162,6 @@ class WeChatBridge:
                 logger.debug(f"已忽略公众号/系统账号消息: {chat_id}")
                 return
 
-            # 停机期间产生的历史消息一律丢弃：否则一开机就把昨晚群聊里的 @
-            # 全部当成新消息回一遍，链接也会照着几小时前的分享重新下载。
-            if self._is_pre_start_history(msg):
-                return
-
             room_name = room_name or self._chat_display_name(chat_id)
             raw_content = getattr(msg, "content", "") or ""
             if not isinstance(raw_content, str):
@@ -2212,6 +2207,13 @@ class WeChatBridge:
                             f"出站回流确认发送成功 [{room_name}] "
                             f"age={time.monotonic() - started:.2f}s"
                         )
+            # 停机期间产生的历史消息一律丢弃：否则一开机就把昨晚群聊里的 @
+            # 全部当成新消息回一遍，链接也会照着几小时前的分享重新下载。
+            # 放在回流确认之后：数据库 create_time 可能滞后系统时钟约 90 秒，
+            # 先过滤会把刚发出消息的回流误判成"停机历史"吞掉，回流确认就
+            # 永远等不到（表现为发送成功却报"结果未确认"）。
+            if self._is_pre_start_history(msg):
+                return
             if is_self:
                 logger.debug(
                     f"已忽略机器人自己发出的消息 [{room_name}]: "
@@ -3290,10 +3292,12 @@ class WeChatBridge:
                 try:
                     # Wait on the event loop so incoming WeChat callbacks can set
                     # the echo event. The sender thread must keep that event alive
-                    # until this window ends; otherwise this would return
-                    # immediately instead of waiting three seconds.
+                    # until this window ends. The window must be generous: the
+                    # outgoing message reaches the local DB with variable delay,
+                    # and a too-short window misreports delivered messages as
+                    # uncertain (observed: 3s missed a ~4s DB write).
                     if await self._wait_outbound_echo_async(
-                        room_name, content, timeout=3.0
+                        room_name, content, timeout=8.0
                     ):
                         self._last_send_at = time.monotonic()
                         self._send_failures = 0
@@ -3302,7 +3306,7 @@ class WeChatBridge:
                         logger.info(f"发送后收到自身消息回流，确认成功 [{room_name}]")
                         return True
                     logger.warning(
-                        f"已调用发送但 3 秒内未收到自身消息回流，按结果不确定处理，不重发 [{room_name}]"
+                        f"已调用发送但 8 秒内未收到自身消息回流，按结果不确定处理，不重发 [{room_name}]"
                     )
                     return False
                 finally:
@@ -3609,6 +3613,11 @@ class WeChatBridge:
                     if uia_result is None:
                         logger.error(f"微信前台状态丢失，拒绝继续回退发送 [{room_name}]")
                         return False
+                    if getattr(self, "_uia_target_mismatch", False):
+                        # 目标会话校验失败：回退路径走同一套搜索，很可能再次落进
+                        # 错误会话，这里直接判失败，交给上层重试。
+                        logger.error(f"目标会话校验失败，跳过回退发送 [{room_name}]")
+                        return False
                     if self._uia_available:
                         # UIA 已可用但未确认成功时，禁止回退到 wechatauto.SendMsg。
                         # SendMsg 内部有三次输入框重试；远程桌面下可能已实际发出，
@@ -3672,6 +3681,7 @@ class WeChatBridge:
                 f"UIA 发送上下文 [{room_name}] current_chat={current_chat!r} "
                 f"thread={threading.get_ident()}"
             )
+            self._uia_target_mismatch = False
             if not self._uia_chat_is_current(current_chat, room_name):
                 logger.info(
                     f"UIA 当前会话不匹配 [{room_name}] current={current_chat!r}，尝试打开目标会话"
@@ -3683,6 +3693,23 @@ class WeChatBridge:
                 logger.info(
                     f"UIA 打开目标会话完成 [{room_name}] current={current_chat!r}"
                 )
+                if not self._uia_chat_is_current(current_chat, room_name):
+                    # 搜索可能落到同前缀的别的会话（如机器人自我会话「X的小助手」）：
+                    # 重开一次再校验，仍不符就放弃本次 UIA 发送，避免发进错误会话。
+                    logger.warning(
+                        f"UIA 打开的会话仍不匹配 [{room_name}] current={current_chat!r}，重试打开"
+                    )
+                    if not uia.open_chat(room_name):
+                        logger.error(f"UIA 重开目标会话失败 [{room_name}]")
+                        self._uia_target_mismatch = True
+                        return False
+                    current_chat = uia.current_chat() or ""
+                    if not self._uia_chat_is_current(current_chat, room_name):
+                        logger.error(
+                            f"UIA 重开后仍不匹配 [{room_name}] current={current_chat!r}，放弃发送"
+                        )
+                        self._uia_target_mismatch = True
+                        return False
             if hasattr(uia, "ensure_window") and not uia.ensure_window():
                 logger.warning(f"UIA 窗口激活失败 [{room_name}]")
                 return False
