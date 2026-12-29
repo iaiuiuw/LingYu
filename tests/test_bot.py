@@ -1256,6 +1256,12 @@ class BridgeStartupHistoryTests(EngineTestCase):
         bridge = object.__new__(module.WeChatBridge)
         bridge._listen_started_at = started_at
         bridge._history_skipped = 0
+        # _handle_message 在历史过滤之前先做自发消息/回流判定；这里绕过了
+        # __init__，需要补齐判定路径会读到的实例属性（与 __init__ 默认值一致）。
+        bridge._bot_names = set()
+        bridge._self_wxid = ""
+        bridge._recent_sent = {}
+        bridge._recent_outbound = {}
         return bridge
 
     def test_message_created_before_start_is_history(self):
